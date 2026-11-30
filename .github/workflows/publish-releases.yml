@@ -45,11 +45,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Swift
-        uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: "6.0"
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -59,9 +54,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build release signing tool
-        run: swift build -c release --product fynncloud-release-tool
 
       - name: Generate signed release manifests
         env:
@@ -76,9 +68,6 @@ jobs:
             echo "Error: secret AIO_RELEASE_PRIVATE_KEY_PEM is not configured in the 'release' environment." >&2
             exit 1
           fi
-
-          RELEASE_TOOL_BIN="$(swift build -c release --show-bin-path)/fynncloud-release-tool"
-          export RELEASE_TOOL_BIN
 
           mkdir -p _site/aio/v1
           echo "releases.fynncloud.ch" > _site/CNAME

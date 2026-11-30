@@ -13,7 +13,6 @@ let package = Package(
     products: [
         .library(name: "FynnCloudAIOCore", targets: ["FynnCloudAIOCore"]),
         .executable(name: "fynncloud-aio", targets: ["FynnCloudAIOExecutable"]),
-        .executable(name: "fynncloud-release-tool", targets: ["FynnCloudReleaseTool"]),
     ],
     dependencies: [
         .package(url: "https://github.com/vapor/vapor.git", from: "4.121.4"),
@@ -40,15 +39,6 @@ let package = Package(
                 .product(name: "Vapor", package: "vapor"),
             ],
             path: "Sources/fynncloud-aio",
-            swiftSettings: swiftSettings
-        ),
-        .executableTarget(
-            name: "FynnCloudReleaseTool",
-            dependencies: [
-                "FynnCloudAIOCore",
-                .product(name: "Crypto", package: "swift-crypto"),
-            ],
-            path: "Sources/fynncloud-release-tool",
             swiftSettings: swiftSettings
         ),
         .testTarget(

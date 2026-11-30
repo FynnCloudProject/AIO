@@ -1,4 +1,7 @@
+# syntax=docker/dockerfile:1
+
 FROM swift:6.0-noble AS build
+ARG TARGETARCH
 
 RUN export DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true \
     && apt-get -q update \
@@ -8,13 +11,14 @@ RUN export DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true \
 WORKDIR /build
 
 COPY ./Package.* ./
-RUN swift package resolve
+RUN --mount=type=cache,id=swift-build-${TARGETARCH},target=/build/.build,sharing=locked \
+    swift package resolve
 
 COPY . .
-RUN swift build -c release --product fynncloud-aio --static-swift-stdlib
-
-WORKDIR /staging
-RUN cp "$(swift build --package-path /build -c release --show-bin-path)/fynncloud-aio" ./
+RUN --mount=type=cache,id=swift-build-${TARGETARCH},target=/build/.build,sharing=locked \
+    swift build -c release --product fynncloud-aio --static-swift-stdlib \
+    && mkdir -p /staging \
+    && cp "$(swift build -c release --show-bin-path)/fynncloud-aio" /staging/fynncloud-aio
 
 FROM ubuntu:noble
 
