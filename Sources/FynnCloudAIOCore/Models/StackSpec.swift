@@ -213,7 +213,7 @@ public struct StackSpec: Codable, Sendable, Equatable {
         "redis": "redis:7.4.1-alpine",
         "server": "ghcr.io/fynncloudproject/server:1.0.0",
         "web": "ghcr.io/fynncloudproject/web:1.0.0",
-        "eurooffice": "ghcr.io/euro-office/documentserver:8.2",
+        "eurooffice": "ghcr.io/euro-office/documentserver:v9.3.8",
         "livekit": "livekit/livekit-server:v1.13.11",
         "restic": "restic/restic:0.17.3",
     ]
