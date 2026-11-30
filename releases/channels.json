@@ -1,0 +1,32 @@
+{
+  "stable": {
+    "version": "2026.12.01",
+    "releaseNotes": "FynnCloud AIO stable release.",
+    "images": {
+      "aio": "ghcr.io/fynncloudproject/aio:stable",
+      "server": "ghcr.io/fynncloudproject/server:latest",
+      "web": "ghcr.io/fynncloudproject/web:latest",
+      "proxy": "caddy:2.11.9-alpine",
+      "db": "pgvector/pgvector:0.8.0-pg16",
+      "redis": "redis:7.4.1-alpine",
+      "eurooffice": "ghcr.io/euro-office/documentserver:8.2",
+      "livekit": "livekit/livekit-server:v1.13.11",
+      "restic": "restic/restic:0.17.3"
+    }
+  },
+  "beta": {
+    "version": "2026.12.01",
+    "releaseNotes": "FynnCloud AIO beta release.",
+    "images": {
+      "aio": "ghcr.io/fynncloudproject/aio:beta",
+      "server": "ghcr.io/fynncloudproject/server:latest",
+      "web": "ghcr.io/fynncloudproject/web:latest",
+      "proxy": "caddy:2.11.9-alpine",
+      "db": "pgvector/pgvector:0.8.0-pg16",
+      "redis": "redis:7.4.1-alpine",
+      "eurooffice": "ghcr.io/euro-office/documentserver:8.2",
+      "livekit": "livekit/livekit-server:v1.13.11",
+      "restic": "restic/restic:0.17.3"
+    }
+  }
+}

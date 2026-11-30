@@ -1,0 +1,111 @@
+name: Publish Signed Release Manifests
+
+on:
+  push:
+    branches:
+      - "main"
+    paths:
+      - "releases/channels.json"
+      - "scripts/build-release-manifest.sh"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Channel(s) to rebuild and publish"
+        type: choice
+        default: all
+        options:
+          - all
+          - stable
+          - beta
+      version:
+        description: "Optional version override (e.g. 2026.12.01; defaults to channels.json)"
+        type: string
+        required: false
+      notes:
+        description: "Optional release notes override"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  packages: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-releases
+  cancel-in-progress: false
+
+jobs:
+  build_manifests:
+    name: Resolve Digests & Sign Manifests
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Swift
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.0"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR (for reading org image digests)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build release signing tool
+        run: swift build -c release --product fynncloud-release-tool
+
+      - name: Generate signed release manifests
+        env:
+          AIO_RELEASE_PRIVATE_KEY_PEM: ${{ secrets.AIO_RELEASE_PRIVATE_KEY_PEM }}
+          KEY_ID: ${{ vars.AIO_RELEASE_KEY_ID }}
+          VERSION_OVERRIDE: ${{ inputs.version }}
+          NOTES_OVERRIDE: ${{ inputs.notes }}
+          TARGET_CHANNEL: ${{ inputs.channel || 'all' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AIO_RELEASE_PRIVATE_KEY_PEM:-}" ]]; then
+            echo "Error: secret AIO_RELEASE_PRIVATE_KEY_PEM is not configured in the 'release' environment." >&2
+            exit 1
+          fi
+
+          RELEASE_TOOL_BIN="$(swift build -c release --show-bin-path)/fynncloud-release-tool"
+          export RELEASE_TOOL_BIN
+
+          mkdir -p _site/aio/v1
+          echo "releases.fynncloud.ch" > _site/CNAME
+
+          for ch in stable beta; do
+            if [[ "$TARGET_CHANNEL" == "all" || "$TARGET_CHANNEL" == "$ch" ]]; then
+              ./scripts/build-release-manifest.sh "$ch" "_site/aio/v1/${ch}.json"
+            else
+              # Preserve the other channel's existing manifest when publishing a single channel.
+              curl -fsSL "https://releases.fynncloud.ch/aio/v1/${ch}.json" -o "_site/aio/v1/${ch}.json" \
+                || ./scripts/build-release-manifest.sh "$ch" "_site/aio/v1/${ch}.json"
+            fi
+          done
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: [build_manifests]
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
