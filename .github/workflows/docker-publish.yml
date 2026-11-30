@@ -7,7 +7,6 @@ on:
       - "beta"
     tags:
       - "v*.*.*"
-      - "20*.*.*"
     paths-ignore:
       - "README.md"
       - "releases/**"
@@ -69,7 +68,7 @@ jobs:
             type=raw,value=stable,enable=${{ github.ref == 'refs/heads/main' }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' }}
-            type=ref,event=tag
+            type=semver,pattern={{version}}
             type=ref,event=pr
           flavor: |
             latest=false
@@ -152,7 +151,7 @@ jobs:
             type=raw,value=stable,enable=${{ github.ref == 'refs/heads/main' }}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
             type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' }}
-            type=ref,event=tag
+            type=semver,pattern={{version}}
           flavor: |
             latest=false
 
