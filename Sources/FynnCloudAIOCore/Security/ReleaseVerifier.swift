@@ -8,7 +8,14 @@ public enum ReleaseVerifier {
     /// Embedded trusted FynnCloud Release Signing Public Keys (P-256 SPKI PEM, named_curve).
     /// Generate with `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve`
     /// (multiple keys allow zero-downtime key rotation), or supply via `AIO_RELEASE_PUBLIC_KEY_PEM`.
-    public static let defaultPublicKeyPEMs: [String] = []
+    public static let defaultPublicKeyPEMs: [String] = [
+        """
+        -----BEGIN PUBLIC KEY-----
+        MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4Mh2L5dNEGNvj2ug/qpAMizpqjeh
+        NgM9/arkNClAKuPCFQkwKWbusRu0dTAel+ik2M/3CS5GfQOS0OGqQkxRpA==
+        -----END PUBLIC KEY-----
+        """,
+    ]
 
     /// Trusted repository prefix for first-party FynnCloud images.
     public static let firstPartyComponents: Set<String> = ["server", "web", "aio"]
