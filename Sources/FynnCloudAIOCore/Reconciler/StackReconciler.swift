@@ -215,6 +215,7 @@ public actor StackReconciler {
                     return existing.imageId != desiredImage.id
                 }()
 
+                var startedNow = false
                 if existing == nil || currentHash != plan.specHash || imageChanged {
                     logger.info("Reconciling container '\(plan.containerName)' (component: \(plan.id))")
                     onProgress?("Starting \(plan.containerName)...")
@@ -224,16 +225,25 @@ public actor StackReconciler {
                         try await docker.connectContainer(containerName: plan.containerName, toNetwork: extraNet)
                     }
                     try await docker.startContainer(name: plan.containerName)
+                    startedNow = true
                 } else if let existing, !existing.running {
                     onProgress?("Starting \(plan.containerName)...")
                     for extraNet in plan.additionalNetworks where !existing.networks.contains(extraNet) {
                         try await docker.connectContainer(containerName: plan.containerName, toNetwork: extraNet)
                     }
                     try await docker.startContainer(name: plan.containerName)
+                    startedNow = true
                 } else if let existing {
                     for extraNet in plan.additionalNetworks where !existing.networks.contains(extraNet) {
                         try await docker.connectContainer(containerName: plan.containerName, toNetwork: extraNet)
                     }
+                }
+
+                // Wait for database and cache containers to pass their healthchecks before starting dependents
+                // (e.g. `fynncloud-server` running auto-migrations against a fresh PostgreSQL initdb).
+                if startedNow && (plan.id == "db" || plan.id == "redis") {
+                    onProgress?("Waiting for \(plan.containerName) to become ready...")
+                    await waitForContainerHealthy(name: plan.containerName, timeoutSeconds: 30)
                 }
             }
 
@@ -342,6 +352,18 @@ public actor StackReconciler {
         }
 
         return results
+    }
+
+    private func waitForContainerHealthy(name: String, timeoutSeconds: Int = 30) async {
+        let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
+        while Date() < deadline {
+            if let info = try? await docker.inspectContainer(name: name), info.running {
+                if info.healthStatus == nil || info.healthStatus == "healthy" {
+                    return
+                }
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
     }
 
     /// Waits up to `timeoutSeconds` for all enabled core containers (`db`, `redis`, `server`, `web`, `proxy`) to report healthy/running.

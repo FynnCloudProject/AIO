@@ -210,7 +210,13 @@ public struct AIOSetupCommand: AsyncCommand {
         _ = try await reconciler.reconcile { message in
             console.output("  • \(message)", style: .init(color: .brightBlack))
         }
-        console.output("  ✓ Core stack running", style: .init(color: .green))
+        console.output("  • Waiting for core services to become healthy...", style: .init(color: .brightBlack))
+        do {
+            try await reconciler.waitForCoreHealthy(timeoutSeconds: 60)
+            console.output("  ✓ Core stack running and healthy", style: .init(color: .green))
+        } catch {
+            console.output("  ! Core stack started, still warming up (check 'docker logs fynncloud-server' if /setup isn't ready in a few seconds)", style: .init(color: .yellow))
+        }
 
         let supervisorDefaultImage = stack.pinnedImages["aio"] ?? UpdateManager.defaultSupervisorImage(for: stack.channel)
         let supervisorOutcome = try await reconciler.ensureSupervisorContainerRunning(defaultImage: supervisorDefaultImage)
