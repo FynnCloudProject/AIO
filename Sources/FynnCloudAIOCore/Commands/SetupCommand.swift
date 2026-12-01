@@ -20,6 +20,9 @@ public struct AIOSetupCommand: AsyncCommand {
         @Option(name: "bind-address", help: "Host bind IP (default 127.0.0.1 in --behind-proxy mode, 0.0.0.0 in Caddy mode)")
         var bindAddress: String?
 
+        @Option(name: "channel", help: "Release channel: stable or beta (default: stable)")
+        var channel: String?
+
         @Flag(name: "enable-office", help: "Enable EuroOffice in-browser document editing (~1.5 GB RAM)")
         var enableOffice: Bool
 
@@ -40,6 +43,7 @@ public struct AIOSetupCommand: AsyncCommand {
     private let secrets: SecretsManager
     private let docker: DockerEngineClient
     private let reconciler: StackReconciler
+    private let updateManager: UpdateManager
     private let diagnostics: DiagnosticsService
 
     public init(
@@ -47,12 +51,14 @@ public struct AIOSetupCommand: AsyncCommand {
         secrets: SecretsManager,
         docker: DockerEngineClient,
         reconciler: StackReconciler,
+        updateManager: UpdateManager,
         diagnostics: DiagnosticsService
     ) {
         self.store = store
         self.secrets = secrets
         self.docker = docker
         self.reconciler = reconciler
+        self.updateManager = updateManager
         self.diagnostics = diagnostics
     }
 
@@ -128,6 +134,40 @@ public struct AIOSetupCommand: AsyncCommand {
             : IngressSpec(mode: .caddy, bindAddress: bindAddr, httpPort: chosenPort, httpsPort: 443)
 
         var stack = try await store.loadOrDefault()
+        let rawChannel = (signature.channel ?? Environment.get("FYNNCLOUD_CHANNEL"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let chosenChannel: ReleaseChannel
+        if let rawChannel, !rawChannel.isEmpty {
+            guard let parsed = ReleaseChannel(rawValue: rawChannel) else {
+                console.output("  [x] Invalid release channel '\(rawChannel)'. Use 'stable' or 'beta'.", style: .init(color: .red))
+                context.application.storage[AIOSetupAbortedKey.self] = true
+                return
+            }
+            chosenChannel = parsed
+        } else {
+            chosenChannel = stack.channel
+        }
+
+        stack.channel = chosenChannel
+        do {
+            let manifest = try await updateManager.fetchVerifiedRelease(channel: chosenChannel)
+            if UpdateManager.compareVersions(manifest.version, stack.version) >= 0 {
+                stack.version = manifest.version
+                for (comp, ref) in manifest.images {
+                    stack.pinnedImages[comp] = ref
+                }
+                console.output("  ✓ Verified signed release \(manifest.version) (\(chosenChannel.rawValue))", style: .init(color: .green))
+            }
+        } catch let verifyError as ReleaseVerifier.VerificationError {
+            console.output("  [✗] Release manifest verification failed: \(verifyError)", style: .init(color: .red))
+            console.output("Setup aborted: refusing to install an unverified or tampered release manifest.", style: .init(color: .red, isBold: true))
+            context.application.storage[AIOSetupAbortedKey.self] = true
+            return
+        } catch {
+            console.output("  ! Could not fetch signed release feed (\(chosenChannel.rawValue)); using built-in default images.", style: .init(color: .yellow))
+        }
+
         stack.domain = chosenDomain
         stack.ingress = ingress
         stack.components.eurooffice.enabled = wantOffice
@@ -172,7 +212,8 @@ public struct AIOSetupCommand: AsyncCommand {
         }
         console.output("  ✓ Core stack running", style: .init(color: .green))
 
-        let supervisorOutcome = try await reconciler.ensureSupervisorContainerRunning()
+        let supervisorDefaultImage = stack.pinnedImages["aio"] ?? UpdateManager.defaultSupervisorImage(for: stack.channel)
+        let supervisorOutcome = try await reconciler.ensureSupervisorContainerRunning(defaultImage: supervisorDefaultImage)
         switch supervisorOutcome {
         case .alreadyRunning:
             console.output("  ✓ Supervisor 'fynncloud-aio' running", style: .init(color: .green))

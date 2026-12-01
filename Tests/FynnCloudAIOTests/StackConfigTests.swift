@@ -47,6 +47,8 @@ struct StackConfigTests {
         let yaml = StackYamlCodec.encode(original)
         let decoded = try StackYamlCodec.decode(yaml)
         #expect(decoded == original)
+        #expect(StackSpec().version == "0.0.0")
+        #expect(UpdateManager.compareVersions("2026.12.01", StackSpec().version) == 1)
     }
 
     @Test("LiveKit routes on /livekit subpath by default and dedicated host when overridden")

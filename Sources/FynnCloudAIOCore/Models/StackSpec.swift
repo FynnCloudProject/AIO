@@ -182,7 +182,7 @@ public struct StackSpec: Codable, Sendable, Equatable {
     public var volumes: StackVolumesSpec?
 
     public init(
-        version: String = "1.0.0",
+        version: String = "0.0.0",
         channel: ReleaseChannel = .stable,
         domain: String = "localhost",
         ingress: IngressSpec = .init(),

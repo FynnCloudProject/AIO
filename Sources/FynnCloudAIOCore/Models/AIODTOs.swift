@@ -454,6 +454,7 @@ public struct AIOUpdateApplyResponse: Content, Sendable {
     public let currentVersion: String
     public let rolledBack: Bool
     public let snapshotId: String?
+    public let inProgress: Bool?
     public let message: String
 
     public init(
@@ -461,12 +462,14 @@ public struct AIOUpdateApplyResponse: Content, Sendable {
         currentVersion: String,
         rolledBack: Bool,
         snapshotId: String?,
+        inProgress: Bool? = nil,
         message: String
     ) {
         self.previousVersion = previousVersion
         self.currentVersion = currentVersion
         self.rolledBack = rolledBack
         self.snapshotId = snapshotId
+        self.inProgress = inProgress
         self.message = message
     }
 }
@@ -481,6 +484,8 @@ public struct AIOBackupConfigUpdateRequest: Content, Sendable {
     public let retention: BackupRetentionSpec
     public let s3AccessKeyId: String?
     public let s3SecretAccessKey: String?
+    public let sftpPrivateKey: String?
+    public let sftpKnownHosts: String?
 
     public init(
         enabled: Bool,
@@ -489,7 +494,9 @@ public struct AIOBackupConfigUpdateRequest: Content, Sendable {
         repository: String,
         retention: BackupRetentionSpec,
         s3AccessKeyId: String? = nil,
-        s3SecretAccessKey: String? = nil
+        s3SecretAccessKey: String? = nil,
+        sftpPrivateKey: String? = nil,
+        sftpKnownHosts: String? = nil
     ) {
         self.enabled = enabled
         self.schedule = schedule
@@ -498,6 +505,8 @@ public struct AIOBackupConfigUpdateRequest: Content, Sendable {
         self.retention = retention
         self.s3AccessKeyId = s3AccessKeyId
         self.s3SecretAccessKey = s3SecretAccessKey
+        self.sftpPrivateKey = sftpPrivateKey
+        self.sftpKnownHosts = sftpKnownHosts
     }
 }
 
@@ -572,8 +581,13 @@ public struct AIORestoreRequest: Content, Sendable {
     public let repository: String?
     public let targetType: BackupTargetType?
     public let backupPassword: String?
+    /// Optional `SECURITY_ENCRYPTION_KEY` from the Recovery Kit when restoring onto a brand-new host
+    /// so restored 2FA/TOTP secrets, app secrets, and encrypted DB settings remain decryptable.
+    public let encryptionKey: String?
     public let s3AccessKeyId: String?
     public let s3SecretAccessKey: String?
+    public let sftpPrivateKey: String?
+    public let sftpKnownHosts: String?
     /// Required when called during first-run setup instead of an admin step-up token.
     public let setupToken: String?
 
@@ -582,16 +596,22 @@ public struct AIORestoreRequest: Content, Sendable {
         repository: String? = nil,
         targetType: BackupTargetType? = nil,
         backupPassword: String? = nil,
+        encryptionKey: String? = nil,
         s3AccessKeyId: String? = nil,
         s3SecretAccessKey: String? = nil,
+        sftpPrivateKey: String? = nil,
+        sftpKnownHosts: String? = nil,
         setupToken: String? = nil
     ) {
         self.snapshotId = snapshotId
         self.repository = repository
         self.targetType = targetType
         self.backupPassword = backupPassword
+        self.encryptionKey = encryptionKey
         self.s3AccessKeyId = s3AccessKeyId
         self.s3SecretAccessKey = s3SecretAccessKey
+        self.sftpPrivateKey = sftpPrivateKey
+        self.sftpKnownHosts = sftpKnownHosts
         self.setupToken = setupToken
     }
 }

@@ -12,6 +12,7 @@ public actor UpdateManager {
     private let backupManager: BackupManager
     private let httpClient: HTTPClient
     private let logger: Logger
+    private var isApplyingUpdate = false
 
     public init(
         store: StackStore,
@@ -37,6 +38,19 @@ public actor UpdateManager {
         "ghcr.io/fynncloudproject/aio:\(channel.rawValue)"
     }
 
+    /// Fetches and cryptographically verifies the signed release manifest for `channel`.
+    /// Throws `ReleaseVerifier.VerificationError` on signature, channel, expiry, digest, or repo policy violations.
+    public func fetchVerifiedRelease(channel: ReleaseChannel) async throws -> AIOReleaseManifest {
+        let feedURL = "\(Self.releaseFeedBaseURL)/\(channel.rawValue).json"
+        let res = try await httpClient.execute(HTTPClientRequest(url: feedURL), timeout: .seconds(10))
+        let buf = try await res.body.collect(upTo: 512 * 1024)
+        guard res.status == .ok else {
+            throw Abort(.badGateway, reason: "Release feed returned HTTP \(res.status.code) for \(feedURL).")
+        }
+        let envelope = try JSONDecoder().decode(AIOSignedReleaseEnvelope.self, from: Data(buffer: buf))
+        return try ReleaseVerifier.verify(envelope: envelope, expectedChannel: channel)
+    }
+
     public func checkForUpdates(channelOverride: ReleaseChannel? = nil) async throws -> AIOUpdateCheckResponse {
         var stack = try await store.loadOrDefault()
         if let ch = channelOverride, ch != stack.channel {
@@ -53,18 +67,11 @@ public actor UpdateManager {
         var isCoreNewer = false
         var sigVerified = false
 
-        let feedURL = "\(Self.releaseFeedBaseURL)/\(stack.channel.rawValue).json"
-        let req = HTTPClientRequest(url: feedURL)
         do {
-            let res = try await httpClient.execute(req, timeout: .seconds(8))
-            let buf = try await res.body.collect(upTo: 512 * 1024)
-            if res.status == .ok {
-                let envelope = try JSONDecoder().decode(AIOSignedReleaseEnvelope.self, from: Data(buffer: buf))
-                let verified = try ReleaseVerifier.verify(envelope: envelope, expectedChannel: stack.channel)
-                verifiedRelease = verified
-                isCoreNewer = Self.compareVersions(verified.version, stack.version) > 0
-                sigVerified = true
-            }
+            let verified = try await fetchVerifiedRelease(channel: stack.channel)
+            verifiedRelease = verified
+            isCoreNewer = Self.compareVersions(verified.version, stack.version) > 0
+            sigVerified = true
         } catch {
             logger.debug("Release feed check unavailable or failed verification: \(error)")
         }
@@ -118,15 +125,8 @@ public actor UpdateManager {
         // Fail closed: require a cryptographically verified `@sha256`-pinned `aio` image from the signed release feed
         // before replacing the privileged `/var/run/docker.sock` supervisor container, unless explicitly overridden.
         let targetImage: String
-        let feedURL = "\(Self.releaseFeedBaseURL)/\(stack.channel.rawValue).json"
         do {
-            let res = try await httpClient.execute(HTTPClientRequest(url: feedURL), timeout: .seconds(10))
-            let buf = try await res.body.collect(upTo: 512 * 1024)
-            guard res.status == .ok else {
-                throw Abort(.badGateway, reason: "Release feed returned HTTP \(res.status.code).")
-            }
-            let envelope = try JSONDecoder().decode(AIOSignedReleaseEnvelope.self, from: Data(buffer: buf))
-            let verified = try ReleaseVerifier.verify(envelope: envelope, expectedChannel: stack.channel)
+            let verified = try await fetchVerifiedRelease(channel: stack.channel)
             guard Self.compareVersions(verified.version, stack.version) >= 0 else {
                 throw Abort(
                     .unprocessableEntity,
@@ -261,9 +261,25 @@ public actor UpdateManager {
         return res.headers.first(name: "docker-content-digest")?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Applies a verified release: verifies signature & digests, takes a pre-update snapshot,
-    /// reconciles core containers, and rolls back automatically if the health gate fails.
+    /// Applies a verified release: synchronously verifies signature/digests and pre-pulls target images online,
+    /// then executes pre-update snapshot, container cutover, health gating, and automatic rollback asynchronously
+    /// so `fynncloud-server` can return a clean HTTP response before being recreated.
     public func applyUpdate(request: AIOUpdateApplyRequest) async throws -> AIOUpdateApplyResponse {
+        guard !isApplyingUpdate else {
+            throw Abort(.conflict, reason: "A stack update is already in progress.")
+        }
+        isApplyingUpdate = true
+        var handedOffToBackground = false
+        defer {
+            if !handedOffToBackground {
+                isApplyingUpdate = false
+            }
+        }
+
+        if (await store.loadRuntimeState()).updateInProgress {
+            throw Abort(.conflict, reason: "A stack update is already in progress.")
+        }
+
         let previousStack = try await store.loadOrDefault()
         let targetEnvelope: AIOSignedReleaseEnvelope
 
@@ -300,36 +316,6 @@ public actor UpdateManager {
             )
         }
 
-        try await store.updateRuntimeState { state in
-            state.updateInProgress = true
-            state.lastUpdateError = nil
-        }
-
-        var preUpdateSnapshotId: String? = nil
-
-        // 2. Enter maintenance mode & capture pre-update backup snapshot
-        var maintStack = previousStack
-        maintStack.maintenanceMode = true
-        try await store.save(maintStack, reason: "pre-update-\(verifiedManifest.version)")
-        _ = try? await reconciler.reconcile()
-
-        if previousStack.backup.enabled {
-            do {
-                let snap = try await backupManager.runBackup(tag: "pre-update-\(previousStack.version)")
-                preUpdateSnapshotId = snap.snapshotId
-            } catch {
-                // Abort rather than upgrading without a rollback snapshot when backups are enabled.
-                _ = try? await store.save(previousStack, reason: "pre-update-backup-failed")
-                _ = try? await reconciler.reconcile(forcePull: false)
-                try? await store.updateRuntimeState { state in
-                    state.updateInProgress = false
-                    state.lastUpdateError = "Aborted update: pre-update backup failed: \(DiagnosticsService.redactSecretsInText("\(error)"))"
-                }
-                throw Abort(.badGateway, reason: "Aborted update because pre-update backup failed: \(error)")
-            }
-        }
-
-        // 3. Apply new version & digest-pinned images, then reconcile and run health gate
         var upgradedStack = previousStack
         upgradedStack.version = verifiedManifest.version
         upgradedStack.channel = verifiedManifest.channel
@@ -338,38 +324,137 @@ public actor UpdateManager {
         }
         upgradedStack.maintenanceMode = false
 
+        // 2. Pre-pull all target images while the stack stays 100% online.
+        // Any pull failure (e.g. missing arch manifest or registry outage) aborts cleanly with zero downtime.
+        try await store.updateRuntimeState { state in
+            state.updateInProgress = true
+            state.lastUpdateError = nil
+        }
+
+        var requiredComponentKeys = ["proxy", "db", "redis", "server", "web"]
+        if previousStack.components.eurooffice.enabled {
+            requiredComponentKeys.append("eurooffice")
+        }
+        if previousStack.components.livekit.enabled {
+            requiredComponentKeys.append("livekit")
+        }
+        if previousStack.backup.enabled {
+            requiredComponentKeys.append("restic")
+        }
+
+        var seenImages = Set<String>()
+        var imagesToPrePull: [String] = []
+        for key in requiredComponentKeys {
+            if let ref = upgradedStack.pinnedImages[key] ?? StackSpec.defaultImages[key],
+               !ref.isEmpty,
+               seenImages.insert(ref).inserted {
+                imagesToPrePull.append(ref)
+            }
+        }
+        if let aioImage = verifiedManifest.images["aio"], !aioImage.isEmpty, seenImages.insert(aioImage).inserted {
+            imagesToPrePull.append(aioImage)
+        }
+
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for ref in imagesToPrePull {
+                    let shouldForcePull = !ref.contains("@sha256:")
+                    group.addTask {
+                        try await self.docker.ensureImage(reference: ref, forcePull: shouldForcePull)
+                    }
+                }
+                try await group.waitForAll()
+            }
+        } catch {
+            let cleanError = DiagnosticsService.redactSecretsInText("\(error)")
+            try? await store.updateRuntimeState { state in
+                state.updateInProgress = false
+                state.lastUpdateError = "Failed to pull images for \(verifiedManifest.version) (stack unchanged): \(cleanError)"
+            }
+            throw error
+        }
+
+        // 3. Hand off container swap, health gate, and rollback to a background task so this HTTP response
+        // finishes cleanly before `fynncloud-server` or `fynncloud-proxy` is recreated.
+        handedOffToBackground = true
+        Task {
+            await self.runApplyCutover(
+                previousStack: previousStack,
+                upgradedStack: upgradedStack,
+                verifiedManifest: verifiedManifest
+            )
+        }
+
+        return AIOUpdateApplyResponse(
+            previousVersion: previousStack.version,
+            currentVersion: previousStack.version,
+            rolledBack: false,
+            snapshotId: nil,
+            inProgress: true,
+            message: "Verified and pre-pulled \(verifiedManifest.version). Applying update in the background..."
+        )
+    }
+
+    private func runApplyCutover(
+        previousStack: StackSpec,
+        upgradedStack: StackSpec,
+        verifiedManifest: AIOReleaseManifest
+    ) async {
+        defer { isApplyingUpdate = false }
+
+        // Give the HTTP 200 response a moment to flush through fynncloud-server & Caddy before touching containers.
+        try? await Task.sleep(nanoseconds: 500_000_000)
+
+        var preUpdateSnapshotId: String? = nil
+
+        // Capture pre-update snapshot in maintenance mode when backups are enabled.
+        if previousStack.backup.enabled {
+            var maintStack = previousStack
+            maintStack.maintenanceMode = true
+            _ = try? await store.save(maintStack, reason: "pre-update-\(verifiedManifest.version)")
+            _ = try? await reconciler.reconcile(forcePull: false)
+
+            do {
+                let snap = try await backupManager.runBackup(tag: "pre-update-\(previousStack.version)")
+                preUpdateSnapshotId = snap.snapshotId
+            } catch {
+                // Abort rather than upgrading without a rollback snapshot when backups are enabled.
+                let cleanError = DiagnosticsService.redactSecretsInText("\(error)")
+                logger.error("Aborted update to \(verifiedManifest.version): pre-update backup failed: \(cleanError)")
+                _ = try? await store.save(previousStack, reason: "pre-update-backup-failed")
+                _ = try? await reconciler.reconcile(forcePull: false)
+                try? await store.updateRuntimeState { state in
+                    state.updateInProgress = false
+                    state.lastUpdateError = "Aborted update: pre-update backup failed: \(cleanError)"
+                }
+                return
+            }
+        }
+
+        // Apply new version & digest-pinned images, reconcile pre-pulled containers, and run health gate.
         do {
             try await store.save(upgradedStack, reason: "upgrade-to-\(verifiedManifest.version)")
-            _ = try await reconciler.reconcile(forcePull: true)
-            try await reconciler.waitForCoreHealthy(timeoutSeconds: 60)
+            _ = try await reconciler.reconcile(forcePull: false)
+            try await reconciler.waitForCoreHealthy(timeoutSeconds: 90)
 
-            if let aioImage = verifiedManifest.images["aio"], !aioImage.isEmpty {
-                try? await docker.ensureImage(reference: aioImage, forcePull: true)
-                _ = try? await reconciler.ensureSupervisorContainerRunning(
-                    defaultImage: aioImage,
-                    replaceIfImageChanged: true,
-                    handoffDelaySeconds: 2
-                )
-            }
-
+            // Mark complete BEFORE scheduling any supervisor self-swap so state stays clean across restart.
             try await store.updateRuntimeState { state in
                 state.updateInProgress = false
                 state.lastUpdateAt = Date()
                 state.lastUpdateError = nil
             }
 
-            return AIOUpdateApplyResponse(
-                previousVersion: previousStack.version,
-                currentVersion: verifiedManifest.version,
-                rolledBack: false,
-                snapshotId: preUpdateSnapshotId,
-                message: "Updated cleanly to FynnCloud \(verifiedManifest.version)."
-            )
+            if let aioImage = verifiedManifest.images["aio"], !aioImage.isEmpty {
+                _ = try? await reconciler.ensureSupervisorContainerRunning(
+                    defaultImage: aioImage,
+                    replaceIfImageChanged: true,
+                    handoffDelaySeconds: 2
+                )
+            }
         } catch {
-            let failureReason = "\(error)"
+            let failureReason = DiagnosticsService.redactSecretsInText("\(error)")
             logger.error("Upgrade to \(verifiedManifest.version) failed health gate (\(failureReason)); initiating automatic rollback to \(previousStack.version)")
 
-            // Automatic rollback
             _ = try? await store.save(previousStack, reason: "rollback-to-\(previousStack.version)")
             if let snapId = preUpdateSnapshotId {
                 _ = try? await backupManager.restore(request: AIORestoreRequest(snapshotId: snapId))
@@ -381,14 +466,6 @@ public actor UpdateManager {
                 state.updateInProgress = false
                 state.lastUpdateError = "Update to \(verifiedManifest.version) failed and was automatically rolled back: \(failureReason)"
             }
-
-            return AIOUpdateApplyResponse(
-                previousVersion: previousStack.version,
-                currentVersion: previousStack.version,
-                rolledBack: true,
-                snapshotId: preUpdateSnapshotId,
-                message: "Health gate failed during update to \(verifiedManifest.version). Automatically rolled back to \(previousStack.version)."
-            )
         }
     }
 

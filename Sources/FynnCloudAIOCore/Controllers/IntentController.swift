@@ -388,6 +388,25 @@ public struct IntentController: RouteCollection, Sendable {
             throw Abort(.unprocessableEntity, reason: "Backup retention counts are out of allowed bounds.")
         }
 
+        let trimmedSftpKey = body.sftpPrivateKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSftpKnownHosts = body.sftpKnownHosts?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let key = trimmedSftpKey, key.contains("\0") {
+            throw Abort(.unprocessableEntity, reason: "Invalid SFTP private key.")
+        }
+        if let hosts = trimmedSftpKnownHosts, hosts.contains("\0") {
+            throw Abort(.unprocessableEntity, reason: "Invalid SFTP known_hosts content.")
+        }
+
+        if body.enabled && body.targetType == .sftp {
+            let existingKey = await secrets.readOptional(.backupSftpPrivateKey)
+            let existingHosts = await secrets.readOptional(.backupSftpKnownHosts)
+            let hasKey = (trimmedSftpKey?.isEmpty == false) || (existingKey?.isEmpty == false)
+            let hasHosts = (trimmedSftpKnownHosts?.isEmpty == false) || (existingHosts?.isEmpty == false)
+            guard hasKey, hasHosts else {
+                throw Abort(.unprocessableEntity, reason: "SFTP backups require both an SSH private key and a pinned known_hosts entry (from ssh-keyscan).")
+            }
+        }
+
         var stack = try await store.loadOrDefault()
         stack.backup.enabled = body.enabled
         stack.backup.schedule = trimmedSchedule
@@ -401,6 +420,12 @@ public struct IntentController: RouteCollection, Sendable {
         }
         if let secretKey = body.s3SecretAccessKey, !secretKey.isEmpty {
             try await secrets.write(.backupS3SecretAccessKey, value: secretKey)
+        }
+        if let sftpKey = trimmedSftpKey, !sftpKey.isEmpty {
+            try await secrets.write(.backupSftpPrivateKey, value: sftpKey)
+        }
+        if let sftpHosts = trimmedSftpKnownHosts, !sftpHosts.isEmpty {
+            try await secrets.write(.backupSftpKnownHosts, value: sftpHosts)
         }
 
         await auditLogger.record(
@@ -427,6 +452,11 @@ public struct IntentController: RouteCollection, Sendable {
 
         guard StackInputValidator.isValidSnapshotId(body.snapshotId) else {
             throw Abort(.unprocessableEntity, reason: "Invalid snapshot identifier (expected 'latest' or 8-64 hex characters).")
+        }
+        if let encKey = body.encryptionKey?.trimmingCharacters(in: .whitespacesAndNewlines), !encKey.isEmpty {
+            guard encKey.utf8.count >= 32, !StackInputValidator.containsControlCharacters(encKey) else {
+                throw Abort(.unprocessableEntity, reason: "Restored encryption key must be at least 32 characters and contain no control characters.")
+            }
         }
         if let overrideRepo = body.repository?.trimmingCharacters(in: .whitespacesAndNewlines), !overrideRepo.isEmpty {
             let currentStack = try await store.loadOrDefault()

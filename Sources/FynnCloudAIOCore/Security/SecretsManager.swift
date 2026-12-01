@@ -22,6 +22,8 @@ public actor SecretsManager {
         case resticPassword = "restic_password"
         case backupS3AccessKeyId = "backup_s3_access_key_id"
         case backupS3SecretAccessKey = "backup_s3_secret_access_key"
+        case backupSftpPrivateKey = "backup_sftp_private_key"
+        case backupSftpKnownHosts = "backup_sftp_known_hosts"
     }
 
     private struct StoredSetupToken: Codable, Sendable {

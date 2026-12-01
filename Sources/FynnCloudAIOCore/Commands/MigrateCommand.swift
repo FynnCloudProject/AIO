@@ -222,7 +222,11 @@ public struct AIOMigrateCommand: AsyncCommand {
             console.output("  • Ingress: built-in Caddy HTTPS on \(bindAddr):80 & 443", style: .init(color: .brightBlack))
         }
         console.output("  • EuroOffice: \(discovered.euroofficeEnabled ? "enabled" : "disabled")", style: .init(color: .brightBlack))
-        console.output("  • Secrets preserved: DB_PASSWORD, SECURITY_ENCRYPTION_KEY, AUTH_JWT_SECRET\(discovered.redisPassword != nil ? ", REDIS_PASSWORD" : "")\(discovered.euroofficeJwtSecret != nil ? ", DOCS_JWT_SECRET" : "")", style: .init(color: .brightBlack))
+        var preservedSecrets = ["DB_PASSWORD", "SECURITY_ENCRYPTION_KEY"]
+        if discovered.jwtSecret != nil { preservedSecrets.append("AUTH_JWT_SECRET") }
+        if discovered.redisPassword != nil { preservedSecrets.append("REDIS_PASSWORD") }
+        if discovered.euroofficeJwtSecret != nil { preservedSecrets.append("DOCS_JWT_SECRET") }
+        console.output("  • Secrets preserved: \(preservedSecrets.joined(separator: ", "))", style: .init(color: .brightBlack))
         if !discovered.extraServerEnv.isEmpty {
             let keys = discovered.extraServerEnv.keys.sorted().joined(separator: ", ")
             console.output("  • Extra server env preserved: \(keys)", style: .init(color: .brightBlack))
@@ -338,7 +342,9 @@ public struct AIOMigrateCommand: AsyncCommand {
             if let redisPass = discovered.redisPassword {
                 try await secrets.write(.redisPassword, value: redisPass)
             }
-            try await secrets.write(.jwtSecret, value: discovered.jwtSecret)
+            if let jwt = discovered.jwtSecret {
+                try await secrets.write(.jwtSecret, value: jwt)
+            }
             try await secrets.write(.encryptionKey, value: discovered.encryptionKey)
             if let officeJwt = discovered.euroofficeJwtSecret {
                 try await secrets.write(.euroofficeJwtSecret, value: officeJwt)

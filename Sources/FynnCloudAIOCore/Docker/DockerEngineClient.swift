@@ -303,6 +303,44 @@ public struct DockerEngineClient: Sendable {
         return res.status == .ok
     }
 
+    public func listVolumes(prefix: String) async -> [String] {
+        let req = makeRequest(.GET, path: "/volumes")
+        guard let res = try? await client.execute(req, timeout: .seconds(10)),
+              res.status == .ok,
+              let buf = try? await res.body.collect(upTo: 2 * 1024 * 1024),
+              let json = try? JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [String: Any],
+              let volumes = json["Volumes"] as? [[String: Any]]
+        else {
+            return []
+        }
+        return volumes
+            .compactMap { $0["Name"] as? String }
+            .filter { $0.hasPrefix(prefix) }
+            .sorted()
+    }
+
+    public func listRunningContainers(namePrefix: String) async -> [String] {
+        let req = makeRequest(.GET, path: "/containers/json")
+        guard let res = try? await client.execute(req, timeout: .seconds(10)),
+              res.status == .ok,
+              let buf = try? await res.body.collect(upTo: 2 * 1024 * 1024),
+              let containers = try? JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [[String: Any]]
+        else {
+            return []
+        }
+        var matched: [String] = []
+        for c in containers {
+            guard let names = c["Names"] as? [String] else { continue }
+            for rawName in names {
+                let clean = rawName.hasPrefix("/") ? String(rawName.dropFirst()) : rawName
+                if clean.hasPrefix(namePrefix) {
+                    matched.append(clean)
+                }
+            }
+        }
+        return matched.sorted()
+    }
+
     public func volumeHasData(source: String, carrierImage: String) async throws -> Bool {
         let (code, _) = try await runEphemeralJob(
             namePrefix: "fynncloud-volcheck",
@@ -505,10 +543,17 @@ public struct DockerEngineClient: Sendable {
         let pullRes = try await client.execute(pullReq, timeout: .seconds(600))
         // Consume the streaming progress JSON lines until pull completes and detect stream-embedded errors.
         let streamBuf = try await pullRes.body.collect(upTo: 8 * 1024 * 1024)
-        guard pullRes.status == .ok else {
-            throw Abort(.badGateway, reason: "Failed to pull image '\(reference)': HTTP \(pullRes.status.code)")
-        }
         let streamText = String(buffer: streamBuf)
+        guard pullRes.status == .ok else {
+            var detail: String? = nil
+            if let data = streamText.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let msg = obj["message"] as? String, !msg.isEmpty {
+                detail = msg
+            }
+            let suffix = detail.map { " (\($0))" } ?? ""
+            throw Abort(.badGateway, reason: "Failed to pull image '\(reference)': HTTP \(pullRes.status.code)\(suffix)")
+        }
         for line in streamText.components(separatedBy: .newlines) where !line.isEmpty {
             if let data = line.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

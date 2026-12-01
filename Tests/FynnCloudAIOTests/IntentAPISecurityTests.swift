@@ -89,6 +89,9 @@ struct IntentAPISecurityTests {
         let tempDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("fynncloud-aio-api-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(atPath: tempDir) }
 
+        setenv("AIO_RELEASE_FEED_URL", "http://127.0.0.1:9", 1)
+        defer { unsetenv("AIO_RELEASE_FEED_URL") }
+
         let config = AIOConfiguration(
             dataDirectory: tempDir,
             socketPath: nil,
@@ -148,6 +151,50 @@ struct IntentAPISecurityTests {
             ) { res async in
                 #expect(res.status == .unprocessableEntity)
             }
+
+            // Stack update with tampered/invalid signed envelope is rejected with 422 before touching containers
+            let fakeManifest = AIOReleaseManifest(
+                version: "2026.12.01",
+                channel: .stable,
+                publishedAt: "2026-12-01T00:00:00Z",
+                releaseNotes: "Tampered",
+                images: [
+                    "proxy": "caddy:2.11.9-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "db": "pgvector/pgvector:0.8.0-pg16@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "redis": "redis:7.4.1-alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "server": "ghcr.io/fynncloudproject/server:1.0.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "web": "ghcr.io/fynncloudproject/web:1.0.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                ]
+            )
+            let badApplyBody = try JSONEncoder().encode(
+                AIOUpdateApplyRequest(
+                    channel: .stable,
+                    signedEnvelope: AIOSignedReleaseEnvelope(manifest: fakeManifest, signatureBase64: "AAAA")
+                )
+            )
+            let applyStepUp = try AIOSignatureScheme.issueStepUpToken(secret: hmac, action: "updates:apply", adminId: "admin-1")
+            try await app.testing().test(
+                .POST,
+                "v1/updates/apply",
+                headers: signedHeaders(secret: hmac, method: "POST", path: "/v1/updates/apply", body: badApplyBody, stepUpToken: applyStepUp),
+                body: .init(data: badApplyBody)
+            ) { res async in
+                #expect(res.status == .unprocessableEntity)
+            }
+
+            // Concurrent update request is rejected with 409 Conflict when updateInProgress is true
+            let store = StackStore(dataDirectory: tempDir)
+            try await store.updateRuntimeState { $0.updateInProgress = true }
+            let conflictStepUp = try AIOSignatureScheme.issueStepUpToken(secret: hmac, action: "updates:apply", adminId: "admin-1")
+            try await app.testing().test(
+                .POST,
+                "v1/updates/apply",
+                headers: signedHeaders(secret: hmac, method: "POST", path: "/v1/updates/apply", body: badApplyBody, stepUpToken: conflictStepUp),
+                body: .init(data: badApplyBody)
+            ) { res async in
+                #expect(res.status == .conflict)
+            }
+            try await store.updateRuntimeState { $0.updateInProgress = false }
 
             // Domain injection and snapshotId flag injection rejected with 422
             let injectBody = try JSONEncoder().encode(

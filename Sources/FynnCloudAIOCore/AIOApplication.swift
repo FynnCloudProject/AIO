@@ -61,8 +61,12 @@ struct AIODaemonLifecycleHandler: LifecycleHandler {
             return
         }
 
-        if let socketPath, FileManager.default.fileExists(atPath: socketPath) {
-            applySocketPermissions(at: socketPath)
+        if let socketPath {
+            let sockDir = (socketPath as NSString).deletingLastPathComponent
+            BackupManager.clearStaleFreezeLock(in: sockDir)
+            if FileManager.default.fileExists(atPath: socketPath) {
+                applySocketPermissions(at: socketPath)
+            }
         }
 
         guard app.environment != .testing else { return }
@@ -78,18 +82,27 @@ struct AIODaemonLifecycleHandler: LifecycleHandler {
                     try? await Task.sleep(nanoseconds: 10_000_000)
                 }
             }
+            if (await store.loadRuntimeState()).updateInProgress {
+                app.logger.warning("Clearing stale updateInProgress flag after supervisor restart")
+                try? await store.updateRuntimeState { state in
+                    state.updateInProgress = false
+                    if state.lastUpdateError == nil {
+                        state.lastUpdateError = "Supervisor restarted while an update was in progress. Check container health and retry if needed."
+                    }
+                }
+            }
             if await docker.ping(), await store.exists {
                 _ = try? await reconciler.reconcile()
             }
 
-            var tick = 0
+            var lastBackupMinuteKey: String? = nil
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15 * 1_000_000_000)
-                tick += 1
                 guard await docker.ping(), let stack = try? await store.loadOrDefault() else { continue }
                 let runtime = await store.loadRuntimeState()
+                let backupBusy = await backupManager.isBackupOrRestoreActive
 
-                if !stack.maintenanceMode && !runtime.updateInProgress {
+                if !stack.maintenanceMode && !runtime.updateInProgress && !backupBusy {
                     if let statuses = try? await reconciler.inspectComponentStatuses(stack: stack),
                        statuses.contains(where: { $0.enabled && ($0.state == "missing" || $0.state == "stopped") }) {
                         app.logger.warning("Detected stopped/missing enabled container(s); triggering reconcile")
@@ -97,10 +110,13 @@ struct AIODaemonLifecycleHandler: LifecycleHandler {
                     }
                 }
 
-                if tick % 4 == 0, stack.backup.enabled {
-                    let shouldBackup = runtime.lastBackupAt.map { Date().timeIntervalSince($0) >= 24 * 3600 } ?? true
-                    if shouldBackup && Self.matchesCurrentHourMinute(cron: stack.backup.schedule) {
-                        _ = try? await backupManager.runBackup(tag: "scheduled")
+                if stack.backup.enabled && !runtime.updateInProgress {
+                    let now = Date()
+                    let minuteKey = CronScheduleMatcher.minuteKey(for: now)
+                    let minGapPassed = runtime.lastBackupAt.map { now.timeIntervalSince($0) >= 55 } ?? true
+                    if minuteKey != lastBackupMinuteKey && minGapPassed && CronScheduleMatcher.matches(cron: stack.backup.schedule, date: now) {
+                        lastBackupMinuteKey = minuteKey
+                        _ = try? await backupManager.runBackup(tag: "scheduled", stopServerForFreeze: true)
                         let latestRuntime = await store.loadRuntimeState()
                         let shouldDrill = latestRuntime.lastRestoreDrillAt.map { Date().timeIntervalSince($0) >= 7 * 24 * 3600 } ?? true
                         if shouldDrill {
@@ -113,13 +129,7 @@ struct AIODaemonLifecycleHandler: LifecycleHandler {
     }
 
     static func matchesCurrentHourMinute(cron: String, now: Date = Date()) -> Bool {
-        let fields = cron.split(separator: " ").map(String.init)
-        guard fields.count >= 2 else { return false }
-        let cal = Calendar(identifier: .gregorian)
-        let comps = cal.dateComponents([.minute, .hour], from: now)
-        let minMatch = fields[0] == "*" || Int(fields[0]) == comps.minute
-        let hourMatch = fields[1] == "*" || Int(fields[1]) == comps.hour
-        return minMatch && hourMatch
+        CronScheduleMatcher.matches(cron: cron, date: now)
     }
 }
 
@@ -149,7 +159,15 @@ public func configureAIOApplication(
     let auditLogger = AIOAuditLogger(dataDirectory: config.dataDirectory)
     let docker = DockerEngineClient(socketPathOrURL: config.dockerSocketPathOrURL, client: app.http.client.shared)
     let reconciler = StackReconciler(store: store, secrets: secrets, docker: docker, logger: app.logger)
-    let backupManager = BackupManager(store: store, secrets: secrets, docker: docker, reconciler: reconciler, logger: app.logger)
+    let socketDir = config.socketPath.map { ($0 as NSString).deletingLastPathComponent }
+    let backupManager = BackupManager(
+        store: store,
+        secrets: secrets,
+        docker: docker,
+        reconciler: reconciler,
+        logger: app.logger,
+        socketDirectory: socketDir
+    )
     let updateManager = UpdateManager(store: store, docker: docker, reconciler: reconciler, backupManager: backupManager, httpClient: app.http.client.shared, logger: app.logger)
     let diagnostics = DiagnosticsService(store: store, secrets: secrets, docker: docker, reconciler: reconciler)
 
@@ -163,7 +181,7 @@ public func configureAIOApplication(
     }
 
     app.asyncCommands.use(
-        AIOSetupCommand(store: store, secrets: secrets, docker: docker, reconciler: reconciler, diagnostics: diagnostics),
+        AIOSetupCommand(store: store, secrets: secrets, docker: docker, reconciler: reconciler, updateManager: updateManager, diagnostics: diagnostics),
         as: "setup"
     )
     app.asyncCommands.use(

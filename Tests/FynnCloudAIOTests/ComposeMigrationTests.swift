@@ -289,4 +289,19 @@ struct ComposeMigrationTests {
         let audit = await secrets.auditPermissions()
         #expect(audit.allSecure == true)
     }
+
+    @Test("Rotates weak (<32-byte) AUTH_JWT_SECRET during migration instead of causing server boot crash")
+    func rotatesWeakJwtSecretDuringMigration() throws {
+        let state = try ComposeMigrator.resolveDiscoveredState(
+            containers: [:],
+            dotEnv: [
+                "DB_PASSWORD": "db-password-value",
+                "SECURITY_ENCRYPTION_KEY": "encryption-key-at-least-32-bytes-long-value",
+                "JWT_SECRET": "short-dev-key",
+            ],
+            composeProjectOverride: "fynncloud-infrastructure"
+        )
+        #expect(state.jwtSecret == nil)
+        #expect(state.warnings.contains(where: { $0.contains("AUTH_JWT_SECRET") }))
+    }
 }

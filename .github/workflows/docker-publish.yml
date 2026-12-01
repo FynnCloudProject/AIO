@@ -72,9 +72,9 @@ jobs:
         with:
           images: ghcr.io/${{ steps.lowercase.outputs.repo }}
           tags: |
-            type=raw,value=stable,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' }}
+            type=raw,value=stable,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) }}
+            type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' || (startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-')) }}
             type=semver,pattern={{version}}
             type=ref,event=pr
           flavor: |
@@ -155,9 +155,9 @@ jobs:
         with:
           images: ghcr.io/${{ steps.lowercase.outputs.repo }}
           tags: |
-            type=raw,value=stable,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' }}
+            type=raw,value=stable,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) }}
+            type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' || (startsWith(github.ref, 'refs/tags/v') && contains(github.ref, '-')) }}
             type=semver,pattern={{version}}
           flavor: |
             latest=false

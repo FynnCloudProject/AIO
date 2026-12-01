@@ -40,7 +40,7 @@ public enum ComposeMigrator {
         public let containers: [String: DockerContainerDetails]
         public let dbPassword: String
         public let redisPassword: String?
-        public let jwtSecret: String
+        public let jwtSecret: String?
         public let encryptionKey: String
         public let euroofficeJwtSecret: String?
         public let domain: String
@@ -411,15 +411,27 @@ public enum ComposeMigrator {
         guard let encryptionKey else {
             throw MigrationError.missingSecret("SECURITY_ENCRYPTION_KEY")
         }
+        if encryptionKey.utf8.count < 32 {
+            warnings.append("Existing SECURITY_ENCRYPTION_KEY is shorter than 32 bytes; newer FynnCloud Server builds require at least 32 bytes in production.")
+        }
 
-        let jwtSecret = firstNonEmpty([
+        let rawJwtSecret = firstNonEmpty([
             serverEnv["AUTH_JWT_SECRET"],
             serverEnv["JWT_SECRET"],
             dotEnv["AUTH_JWT_SECRET"],
             dotEnv["JWT_SECRET"],
         ])
-        guard let jwtSecret else {
-            throw MigrationError.missingSecret("AUTH_JWT_SECRET")
+        let jwtSecret: String?
+        if let rawJwtSecret {
+            if rawJwtSecret.utf8.count >= 32 {
+                jwtSecret = rawJwtSecret
+            } else {
+                jwtSecret = nil
+                warnings.append("Existing AUTH_JWT_SECRET is shorter than 32 bytes; AIO will generate a new 256-bit JWT secret (existing sessions will need to sign in again).")
+            }
+        } else {
+            jwtSecret = nil
+            warnings.append("No AUTH_JWT_SECRET found; AIO will generate a new 256-bit JWT secret (existing sessions will need to sign in again).")
         }
 
         let rawRedisPassword = firstNonEmpty([
