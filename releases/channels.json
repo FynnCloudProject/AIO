@@ -1,11 +1,11 @@
 {
   "stable": {
-    "version": "2026.12.01",
+    "version": "2026.12.01.1",
     "releaseNotes": "FynnCloud AIO stable release.",
     "images": {
       "aio": "ghcr.io/fynncloudproject/aio:1.0.0",
-      "server": "ghcr.io/fynncloudproject/server:1.0.0",
-      "web": "ghcr.io/fynncloudproject/web:1.0.0",
+      "server": "ghcr.io/fynncloudproject/server:1.0.1",
+      "web": "ghcr.io/fynncloudproject/web:1.0.1",
       "proxy": "caddy:2.11.9-alpine",
       "db": "pgvector/pgvector:0.8.0-pg16",
       "redis": "redis:7.4.1-alpine",
@@ -19,8 +19,8 @@
     "releaseNotes": "FynnCloud AIO beta release.",
     "images": {
       "aio": "ghcr.io/fynncloudproject/aio:1.0.0",
-      "server": "ghcr.io/fynncloudproject/server:1.0.0",
-      "web": "ghcr.io/fynncloudproject/web:1.0.0",
+      "server": "ghcr.io/fynncloudproject/server:1.0.1",
+      "web": "ghcr.io/fynncloudproject/web:1.0.1",
       "proxy": "caddy:2.11.9-alpine",
       "db": "pgvector/pgvector:0.8.0-pg16",
       "redis": "redis:7.4.1-alpine",
