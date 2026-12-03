@@ -29,10 +29,16 @@ public struct AIOMigrateCommand: AsyncCommand {
         @Option(name: "bind-address", help: "Host bind IP (defaults to detected bind address or 127.0.0.1 in --behind-proxy mode)")
         var bindAddress: String?
 
+        @Option(name: "channel", help: "Release channel: stable or beta (default: stable)")
+        var channel: String?
+
         @Flag(name: "reuse-volumes", help: "Mount existing Compose volumes directly in-place instead of copying data (zero extra disk space)")
         var reuseVolumes: Bool
 
-        @Flag(name: "use-default-images", help: "Use AIO's default images instead of preserving currently running Compose container image tags")
+        @Flag(name: "keep-images", help: "Keep existing Compose container image tags instead of updating to the latest AIO release")
+        var keepImages: Bool
+
+        @Flag(name: "use-default-images", help: "Deprecated (now default): update containers to the latest AIO release images")
         var useDefaultImages: Bool
 
         @Flag(name: "dry-run", help: "Inspect and print the migration plan without stopping containers or modifying anything")
@@ -55,17 +61,20 @@ public struct AIOMigrateCommand: AsyncCommand {
     private let secrets: SecretsManager
     private let docker: DockerEngineClient
     private let reconciler: StackReconciler
+    private let updateManager: UpdateManager
 
     public init(
         store: StackStore,
         secrets: SecretsManager,
         docker: DockerEngineClient,
-        reconciler: StackReconciler
+        reconciler: StackReconciler,
+        updateManager: UpdateManager
     ) {
         self.store = store
         self.secrets = secrets
         self.docker = docker
         self.reconciler = reconciler
+        self.updateManager = updateManager
     }
 
     public func run(using context: CommandContext, signature: Signature) async throws {
@@ -81,6 +90,24 @@ public struct AIOMigrateCommand: AsyncCommand {
         if signature.caddy && signature.behindProxy {
             abortMigration("Cannot pass both --caddy and --behind-proxy.", context: context, console: console)
             return
+        }
+        if signature.keepImages && signature.useDefaultImages {
+            abortMigration("Cannot pass both --keep-images and --use-default-images.", context: context, console: console)
+            return
+        }
+
+        let rawChannel = (signature.channel ?? Environment.get("FYNNCLOUD_CHANNEL"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let chosenChannel: ReleaseChannel
+        if let rawChannel, !rawChannel.isEmpty {
+            guard let parsed = ReleaseChannel(rawValue: rawChannel) else {
+                abortMigration("Invalid release channel '\(rawChannel)'. Use 'stable' or 'beta'.", context: context, console: console)
+                return
+            }
+            chosenChannel = parsed
+        } else {
+            chosenChannel = .stable
         }
 
         // 1. Prevent accidental overwrite of an already-initialized AIO stack.
@@ -105,6 +132,22 @@ public struct AIOMigrateCommand: AsyncCommand {
         } catch {
             abortMigration("\(error)", context: context, console: console)
             return
+        }
+
+        // 2b. Resolve target AIO release manifest & latest container images (unless --keep-images is set).
+        var verifiedRelease: AIOReleaseManifest? = nil
+        var releaseWarnings: [String] = []
+        if !signature.keepImages {
+            do {
+                let manifest = try await updateManager.fetchVerifiedRelease(channel: chosenChannel)
+                verifiedRelease = manifest
+                console.output("  ✓ Verified signed release \(manifest.version) (\(chosenChannel.rawValue))", style: .init(color: .green))
+            } catch let verifyError as ReleaseVerifier.VerificationError {
+                abortMigration("Release manifest verification failed: \(verifyError)", context: context, console: console)
+                return
+            } catch {
+                releaseWarnings.append("Could not fetch signed release feed (\(chosenChannel.rawValue)); falling back to built-in default images.")
+            }
         }
 
         // 3. Resolve domain & ingress mode.
@@ -174,12 +217,17 @@ public struct AIOMigrateCommand: AsyncCommand {
             ? .behindExistingProxy(bindAddress: bindAddr, httpPort: chosenPort)
             : IngressSpec(mode: .caddy, bindAddress: bindAddr, httpPort: chosenPort, httpsPort: 443)
 
-        let pinnedImages = signature.useDefaultImages ? StackSpec.defaultImages : discovered.preservedImages
+        let resolvedImages = ComposeMigrator.resolveTargetImages(
+            discovered: discovered,
+            releaseManifest: verifiedRelease,
+            keepExistingImages: signature.keepImages
+        )
+        let pinnedImages = resolvedImages.images
         let targetVolumes = signature.reuseVolumes ? discovered.reusedVolumesSpec() : nil
 
         let targetStack = StackSpec(
-            version: StackSpec().version,
-            channel: .stable,
+            version: resolvedImages.version,
+            channel: chosenChannel,
             domain: chosenDomain,
             ingress: ingress,
             components: ComponentsSpec(
@@ -231,7 +279,31 @@ public struct AIOMigrateCommand: AsyncCommand {
             let keys = discovered.extraServerEnv.keys.sorted().joined(separator: ", ")
             console.output("  • Extra server env preserved: \(keys)", style: .init(color: .brightBlack))
         }
-        console.output("  • Images: server=\(pinnedImages["server"] ?? ""), web=\(pinnedImages["web"] ?? ""), db=\(pinnedImages["db"] ?? "")", style: .init(color: .brightBlack))
+        let releaseLabel: String = {
+            if signature.keepImages {
+                return "keeping existing Compose images (\(chosenChannel.rawValue))"
+            }
+            if let manifest = verifiedRelease {
+                return "\(manifest.version) (\(chosenChannel.rawValue), signed)"
+            }
+            return "built-in AIO defaults (\(chosenChannel.rawValue))"
+        }()
+        console.output("  • Release: \(releaseLabel)", style: .init(color: .brightBlack))
+
+        var imageKeysToDisplay = ["server", "web", "db", "redis", "proxy"]
+        if discovered.euroofficeEnabled {
+            imageKeysToDisplay.append("eurooffice")
+        }
+        console.output("  • Images:", style: .init(color: .brightBlack))
+        for key in imageKeysToDisplay {
+            let target = pinnedImages[key] ?? ""
+            let previous = discovered.containers[key]?.configImage.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let previous, !previous.isEmpty, previous != target {
+                console.output("      - \(key): \(Self.shortImageDisplay(previous)) -> \(Self.shortImageDisplay(target))", style: .init(color: .brightBlack))
+            } else {
+                console.output("      - \(key): \(Self.shortImageDisplay(target))", style: .init(color: .brightBlack))
+            }
+        }
 
         let copyPairs = discovered.volumeCopyPairs.filter { $0.source != $0.target }
         if signature.reuseVolumes {
@@ -248,7 +320,7 @@ public struct AIOMigrateCommand: AsyncCommand {
             }
         }
 
-        for warning in discovered.warnings {
+        for warning in discovered.warnings + releaseWarnings + resolvedImages.warnings {
             console.output("  [!] \(warning)", style: .init(color: .yellow))
         }
 
@@ -269,8 +341,9 @@ public struct AIOMigrateCommand: AsyncCommand {
             }
         }
 
-        // 5. Pre-pull carrier/proxy image & validate target volumes BEFORE stopping the live Compose stack!
+        // 5. Pre-pull updated/missing images & validate target volumes BEFORE stopping the live Compose stack!
         let carrierImage = targetStack.pinnedImages["proxy"] ?? StackSpec.defaultImages["proxy"] ?? "caddy:2.11.9-alpine"
+        let supervisorDefaultImage = targetStack.pinnedImages["aio"] ?? UpdateManager.defaultSupervisorImage(for: chosenChannel)
         console.print("")
         console.output("Preparing images while Compose stack is still running...", style: .init(color: .cyan))
         do {
@@ -283,10 +356,25 @@ public struct AIOMigrateCommand: AsyncCommand {
             if targetStack.components.eurooffice.enabled, let img = targetStack.pinnedImages["eurooffice"], !img.isEmpty {
                 imagesToEnsure.insert(img)
             }
+            if !signature.keepImages && !supervisorDefaultImage.isEmpty {
+                imagesToEnsure.insert(supervisorDefaultImage)
+            }
             for img in imagesToEnsure.sorted() {
-                if !(await docker.imageExists(reference: img)) {
-                    console.output("  • Pulling \(img)...", style: .init(color: .brightBlack))
-                    try await docker.ensureImage(reference: img)
+                let existsLocally = await docker.imageExists(reference: img)
+                // Force-pull mutable tags when updating so stale local copies (e.g. cached ':1.0.0' or ':stable')
+                // are refreshed from the registry; immutable @sha256 digests only need pulling when absent locally.
+                let shouldForcePull = !signature.keepImages && !img.contains("@sha256:")
+                if shouldForcePull || !existsLocally {
+                    console.output("  • Pulling \(Self.shortImageDisplay(img))...", style: .init(color: .brightBlack))
+                    do {
+                        try await docker.ensureImage(reference: img, forcePull: shouldForcePull)
+                    } catch {
+                        if shouldForcePull && existsLocally {
+                            console.output("  [!] Could not refresh '\(img)' from registry (\(error)); using local image.", style: .init(color: .yellow))
+                        } else {
+                            throw error
+                        }
+                    }
                 }
             }
 
@@ -373,9 +461,18 @@ public struct AIOMigrateCommand: AsyncCommand {
         _ = try await reconciler.reconcile { message in
             console.output("  • \(message)", style: .init(color: .brightBlack))
         }
-        console.output("  ✓ Core stack running under AIO", style: .init(color: .green))
+        console.output("  • Waiting for core services to become healthy...", style: .init(color: .brightBlack))
+        do {
+            try await reconciler.waitForCoreHealthy(timeoutSeconds: 60)
+            console.output("  ✓ Core stack running and healthy under AIO", style: .init(color: .green))
+        } catch {
+            console.output("  ! Core stack started, still warming up (check 'docker logs fynncloud-server' if it isn't ready in a few seconds)", style: .init(color: .yellow))
+        }
 
-        let supervisorOutcome = try await reconciler.ensureSupervisorContainerRunning()
+        let supervisorOutcome = try await reconciler.ensureSupervisorContainerRunning(
+            defaultImage: supervisorDefaultImage,
+            replaceIfImageChanged: !signature.keepImages
+        )
         switch supervisorOutcome {
         case .alreadyRunning, .startedExisting:
             console.output("  ✓ Supervisor 'fynncloud-aio' running", style: .init(color: .green))
@@ -413,6 +510,13 @@ public struct AIOMigrateCommand: AsyncCommand {
             }
         }
         console.print("")
+    }
+
+    private static func shortImageDisplay(_ ref: String) -> String {
+        guard let atIdx = ref.range(of: "@sha256:") else { return ref }
+        let prefix = ref[..<atIdx.lowerBound]
+        let digestHex = ref[atIdx.upperBound...]
+        return "\(prefix)@sha256:\(digestHex.prefix(12))…"
     }
 
     private func abortMigration(_ message: String, context: CommandContext, console: any Console) {

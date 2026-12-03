@@ -132,7 +132,18 @@ public enum ContainerPolicyEngine {
     }
 
     public static func appNetworkName(for appId: String) -> String {
-        "fynncloud-app-net-\(appId)"
+        appsNetwork
+    }
+
+    public static func legacyPerAppNetworkNames(for appId: String) -> [String] {
+        [
+            "fynncloud-app-net-\(appId)",
+            "\(appsNetwork)-\(appId)",
+        ]
+    }
+
+    public static func isLegacyPerAppNetwork(_ networkName: String) -> Bool {
+        networkName.hasPrefix("fynncloud-app-net-") || networkName.hasPrefix("\(appsNetwork)-")
     }
 
     public static func sanitizedMountPath(_ raw: String?) -> String {
@@ -351,7 +362,7 @@ public enum ContainerPolicyEngine {
 
         let cName = appContainerName(for: spec.id)
         let vName = appVolumeName(for: spec.id)
-        let netName = appNetworkName(for: spec.id)
+        let netName = appsNetwork
         let portKey = "\(spec.port)/tcp"
 
         var hostConfig: [String: Any] = [

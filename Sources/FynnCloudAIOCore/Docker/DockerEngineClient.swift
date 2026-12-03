@@ -181,6 +181,9 @@ public struct DockerEngineClient: Sendable {
         if baseURL.hasPrefix("http+unix://") || baseURL.hasPrefix("https+unix://") {
             // AsyncHTTPClient leaves Host nil for unixSocket targets, which Docker Engine's HTTP/1.1 parser rejects with 400.
             req.headers.replaceOrAdd(name: "Host", value: "localhost")
+            // Local AF_UNIX connects are sub-millisecond; closing after each request avoids reusing stale or
+            // half-closed HTTP/1.1 keep-alive sockets against dockerd (which can stall until deadlineExceeded).
+            req.headers.replaceOrAdd(name: "Connection", value: "close")
         }
         if let contentType {
             req.headers.replaceOrAdd(name: "Content-Type", value: contentType)
@@ -191,14 +194,65 @@ public struct DockerEngineClient: Sendable {
         return req
     }
 
+    private static func isTransientTransportError(_ error: any Error) -> Bool {
+        if let httpErr = error as? HTTPClientError {
+            return httpErr == .deadlineExceeded
+                || httpErr == .connectTimeout
+                || httpErr == .readTimeout
+                || httpErr == .remoteConnectionClosed
+                || httpErr == .getConnectionFromPoolTimeout
+        }
+        if let chErr = error as? ChannelError, chErr == .ioOnClosedChannel {
+            return true
+        }
+        return false
+    }
+
+    private func executeIdempotentAndCollect(
+        _ request: HTTPClientRequest,
+        timeout: TimeAmount,
+        maxBytes: Int,
+        maxAttempts: Int = 3,
+        operation: String
+    ) async throws -> (HTTPResponseStatus, ByteBuffer) {
+        let attempts = max(1, maxAttempts)
+        var lastError: (any Error)?
+        for attempt in 1...attempts {
+            do {
+                let res = try await client.execute(request, timeout: timeout)
+                let buf = try await res.body.collect(upTo: maxBytes)
+                return (res.status, buf)
+            } catch {
+                lastError = error
+                guard attempt < attempts, Self.isTransientTransportError(error) else {
+                    break
+                }
+                let backoffNs = UInt64(attempt) * 300_000_000
+                try? await Task.sleep(nanoseconds: backoffNs)
+            }
+        }
+        if let err = lastError, Self.isTransientTransportError(err) {
+            throw Abort(
+                .gatewayTimeout,
+                reason: "Docker Engine timed out while \(operation) after \(attempts) attempt(s) (\(err)). Check Docker daemon load and retry."
+            )
+        }
+        throw lastError!
+    }
+
     // MARK: - Daemon Info & Ping
 
     public func ping() async -> Bool {
         let req = makeRequest(.GET, path: "/_ping")
         do {
-            let res = try await client.execute(req, timeout: .seconds(3))
-            _ = try? await res.body.collect(upTo: 1024)
-            return res.status == .ok
+            let (status, _) = try await executeIdempotentAndCollect(
+                req,
+                timeout: .seconds(3),
+                maxBytes: 1024,
+                maxAttempts: 1,
+                operation: "pinging Docker Engine"
+            )
+            return status == .ok
         } catch {
             return false
         }
@@ -206,9 +260,14 @@ public struct DockerEngineClient: Sendable {
 
     public func daemonArchitecture() async -> String? {
         let req = makeRequest(.GET, path: "/version")
-        guard let res = try? await client.execute(req, timeout: .seconds(5)),
-              res.status == .ok,
-              let buf = try? await res.body.collect(upTo: 64 * 1024),
+        guard let (status, buf) = try? await executeIdempotentAndCollect(
+            req,
+            timeout: .seconds(10),
+            maxBytes: 64 * 1024,
+            maxAttempts: 2,
+            operation: "reading Docker Engine version"
+        ),
+              status == .ok,
               let json = try? JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [String: Any]
         else {
             return nil
@@ -221,9 +280,14 @@ public struct DockerEngineClient: Sendable {
     public func ensureNetwork(name: String, isInternal: Bool) async throws {
         let encodedName = Self.encodePathSegment(name)
         let inspectReq = makeRequest(.GET, path: "/networks/\(encodedName)")
-        let inspectRes = try await client.execute(inspectReq, timeout: .seconds(10))
-        _ = try? await inspectRes.body.collect(upTo: 64 * 1024)
-        if inspectRes.status == .ok {
+        let (inspectStatus, _) = try await executeIdempotentAndCollect(
+            inspectReq,
+            timeout: .seconds(15),
+            maxBytes: 64 * 1024,
+            maxAttempts: 2,
+            operation: "inspecting network '\(name)'"
+        )
+        if inspectStatus == .ok {
             return
         }
 
@@ -245,8 +309,15 @@ public struct DockerEngineClient: Sendable {
         }
     }
 
-    public func connectContainer(containerName: String, toNetwork networkName: String) async throws {
-        let payload: [String: Any] = ["Container": containerName]
+    public func connectContainer(
+        containerName: String,
+        toNetwork networkName: String,
+        aliases: [String] = []
+    ) async throws {
+        var payload: [String: Any] = ["Container": containerName]
+        if !aliases.isEmpty {
+            payload["EndpointConfig"] = ["Aliases": aliases]
+        }
         let body = try JSONSerialization.data(withJSONObject: payload)
         let encodedNet = Self.encodePathSegment(networkName)
         let req = makeRequest(.POST, path: "/networks/\(encodedNet)/connect", contentType: "application/json", body: .bytes(body))
@@ -278,6 +349,26 @@ public struct DockerEngineClient: Sendable {
         }
     }
 
+    public func listNetworks(prefix: String) async -> [String] {
+        let req = makeRequest(.GET, path: "/networks")
+        guard let (status, buf) = try? await executeIdempotentAndCollect(
+            req,
+            timeout: .seconds(15),
+            maxBytes: 2 * 1024 * 1024,
+            maxAttempts: 2,
+            operation: "listing networks"
+        ),
+              status == .ok,
+              let networks = try? JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [[String: Any]]
+        else {
+            return []
+        }
+        return networks
+            .compactMap { $0["Name"] as? String }
+            .filter { $0.hasPrefix(prefix) }
+            .sorted()
+    }
+
     public func ensureVolume(name: String, labels: [String: String] = ["ch.fynncloud.aio.managed": "true"]) async throws {
         let payload: [String: Any] = [
             "Name": name,
@@ -296,18 +387,28 @@ public struct DockerEngineClient: Sendable {
     public func volumeExists(name: String) async -> Bool {
         let encodedName = Self.encodePathSegment(name)
         let req = makeRequest(.GET, path: "/volumes/\(encodedName)")
-        guard let res = try? await client.execute(req, timeout: .seconds(10)) else {
+        guard let (status, _) = try? await executeIdempotentAndCollect(
+            req,
+            timeout: .seconds(15),
+            maxBytes: 16 * 1024,
+            maxAttempts: 2,
+            operation: "checking volume '\(name)'"
+        ) else {
             return false
         }
-        _ = try? await res.body.collect(upTo: 16 * 1024)
-        return res.status == .ok
+        return status == .ok
     }
 
     public func listVolumes(prefix: String) async -> [String] {
         let req = makeRequest(.GET, path: "/volumes")
-        guard let res = try? await client.execute(req, timeout: .seconds(10)),
-              res.status == .ok,
-              let buf = try? await res.body.collect(upTo: 2 * 1024 * 1024),
+        guard let (status, buf) = try? await executeIdempotentAndCollect(
+            req,
+            timeout: .seconds(15),
+            maxBytes: 2 * 1024 * 1024,
+            maxAttempts: 2,
+            operation: "listing volumes"
+        ),
+              status == .ok,
               let json = try? JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [String: Any],
               let volumes = json["Volumes"] as? [[String: Any]]
         else {
@@ -320,10 +421,20 @@ public struct DockerEngineClient: Sendable {
     }
 
     public func listRunningContainers(namePrefix: String) async -> [String] {
-        let req = makeRequest(.GET, path: "/containers/json")
-        guard let res = try? await client.execute(req, timeout: .seconds(10)),
-              res.status == .ok,
-              let buf = try? await res.body.collect(upTo: 2 * 1024 * 1024),
+        await listContainers(namePrefix: namePrefix, includeStopped: false)
+    }
+
+    public func listContainers(namePrefix: String, includeStopped: Bool = false) async -> [String] {
+        let path = includeStopped ? "/containers/json?all=true" : "/containers/json"
+        let req = makeRequest(.GET, path: path)
+        guard let (status, buf) = try? await executeIdempotentAndCollect(
+            req,
+            timeout: .seconds(15),
+            maxBytes: 2 * 1024 * 1024,
+            maxAttempts: 2,
+            operation: "listing containers"
+        ),
+              status == .ok,
               let containers = try? JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [[String: Any]]
         else {
             return []
@@ -520,9 +631,14 @@ public struct DockerEngineClient: Sendable {
     public func inspectImage(reference: String) async -> DockerImageInspection? {
         let encoded = Self.encodePathSegment(reference)
         let inspectReq = makeRequest(.GET, path: "/images/\(encoded)/json")
-        guard let inspectRes = try? await client.execute(inspectReq, timeout: .seconds(10)),
-              inspectRes.status == .ok,
-              let buf = try? await inspectRes.body.collect(upTo: 256 * 1024),
+        guard let (status, buf) = try? await executeIdempotentAndCollect(
+            inspectReq,
+            timeout: .seconds(15),
+            maxBytes: 256 * 1024,
+            maxAttempts: 2,
+            operation: "inspecting image '\(reference)'"
+        ),
+              status == .ok,
               let json = try? JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [String: Any]
         else {
             return nil
@@ -541,12 +657,11 @@ public struct DockerEngineClient: Sendable {
         let queryImage = Self.encodeQueryValue(reference)
         let pullReq = makeRequest(.POST, path: "/images/create?fromImage=\(queryImage)")
         let pullRes = try await client.execute(pullReq, timeout: .seconds(600))
-        // Consume the streaming progress JSON lines until pull completes and detect stream-embedded errors.
-        let streamBuf = try await pullRes.body.collect(upTo: 8 * 1024 * 1024)
-        let streamText = String(buffer: streamBuf)
         guard pullRes.status == .ok else {
+            let errBuf = (try? await pullRes.body.collect(upTo: 256 * 1024)) ?? ByteBuffer()
+            let errText = String(buffer: errBuf)
             var detail: String? = nil
-            if let data = streamText.data(using: .utf8),
+            if let data = errText.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let msg = obj["message"] as? String, !msg.isEmpty {
                 detail = msg
@@ -554,15 +669,32 @@ public struct DockerEngineClient: Sendable {
             let suffix = detail.map { " (\($0))" } ?? ""
             throw Abort(.badGateway, reason: "Failed to pull image '\(reference)': HTTP \(pullRes.status.code)\(suffix)")
         }
-        for line in streamText.components(separatedBy: .newlines) where !line.isEmpty {
-            if let data = line.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+
+        // Stream NDJSON progress lines incrementally so multi-GB images (e.g. EuroOffice) never hit a memory cap.
+        var pending = Data()
+        func checkLine(_ lineData: Data) throws {
+            guard !lineData.isEmpty else { return }
+            if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                let errMsg = (obj["error"] as? String) ?? ((obj["errorDetail"] as? [String: Any])?["message"] as? String),
                !errMsg.isEmpty
             {
                 throw Abort(.badGateway, reason: "Failed to pull image '\(reference)': \(errMsg)")
             }
         }
+
+        for try await var chunk in pullRes.body {
+            guard let bytes = chunk.readBytes(length: chunk.readableBytes) else { continue }
+            pending.append(contentsOf: bytes)
+            while let nlIdx = pending.firstIndex(of: 0x0A) {
+                let lineData = pending.subdata(in: pending.startIndex..<nlIdx)
+                pending.removeSubrange(pending.startIndex...nlIdx)
+                try checkLine(lineData)
+            }
+            if pending.count > 1024 * 1024 {
+                pending.removeAll(keepingCapacity: true)
+            }
+        }
+        try checkLine(pending)
     }
 
     // MARK: - Containers
@@ -570,15 +702,20 @@ public struct DockerEngineClient: Sendable {
     public func inspectContainer(name: String) async throws -> DockerContainerInspection? {
         let encodedName = Self.encodePathSegment(name)
         let req = makeRequest(.GET, path: "/containers/\(encodedName)/json")
-        let res = try await client.execute(req, timeout: .seconds(10))
-        let buf = try await res.body.collect(upTo: 512 * 1024)
-        if res.status == .notFound {
+        let (httpStatus, buf) = try await executeIdempotentAndCollect(
+            req,
+            timeout: .seconds(20),
+            maxBytes: 512 * 1024,
+            maxAttempts: 3,
+            operation: "inspecting container '\(name)'"
+        )
+        if httpStatus == .notFound {
             return nil
         }
-        guard res.status == .ok,
+        guard httpStatus == .ok,
               let json = try JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [String: Any]
         else {
-            throw Abort(.badGateway, reason: "Failed to inspect container '\(name)': HTTP \(res.status.code)")
+            throw Abort(.badGateway, reason: "Failed to inspect container '\(name)': HTTP \(httpStatus.code)")
         }
 
         let id = (json["Id"] as? String) ?? ""
@@ -624,15 +761,20 @@ public struct DockerEngineClient: Sendable {
     public func inspectContainerDetailed(name: String) async throws -> DockerContainerDetails? {
         let encodedName = Self.encodePathSegment(name)
         let req = makeRequest(.GET, path: "/containers/\(encodedName)/json")
-        let res = try await client.execute(req, timeout: .seconds(10))
-        let buf = try await res.body.collect(upTo: 512 * 1024)
-        if res.status == .notFound {
+        let (httpStatus, buf) = try await executeIdempotentAndCollect(
+            req,
+            timeout: .seconds(20),
+            maxBytes: 512 * 1024,
+            maxAttempts: 3,
+            operation: "inspecting container '\(name)'"
+        )
+        if httpStatus == .notFound {
             return nil
         }
-        guard res.status == .ok,
+        guard httpStatus == .ok,
               let json = try JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [String: Any]
         else {
-            throw Abort(.badGateway, reason: "Failed to inspect container '\(name)': HTTP \(res.status.code)")
+            throw Abort(.badGateway, reason: "Failed to inspect container '\(name)': HTTP \(httpStatus.code)")
         }
 
         let id = (json["Id"] as? String) ?? ""
@@ -719,9 +861,14 @@ public struct DockerEngineClient: Sendable {
 
         let encoded = Self.encodePathSegment(hostId)
         let req = makeRequest(.GET, path: "/containers/\(encoded)/json")
-        guard let res = try? await client.execute(req, timeout: .seconds(5)),
-              res.status == .ok,
-              let buf = try? await res.body.collect(upTo: 512 * 1024),
+        guard let (status, buf) = try? await executeIdempotentAndCollect(
+            req,
+            timeout: .seconds(10),
+            maxBytes: 512 * 1024,
+            maxAttempts: 2,
+            operation: "inspecting current AIO container"
+        ),
+              status == .ok,
               let json = try? JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [String: Any]
         else {
             return nil
@@ -809,9 +956,14 @@ public struct DockerEngineClient: Sendable {
     public func inspectContainerMounts(name: String) async -> (dataMountSource: String?, dockerSocketSource: String?, env: [String]) {
         let encoded = Self.encodePathSegment(name)
         let req = makeRequest(.GET, path: "/containers/\(encoded)/json")
-        guard let res = try? await client.execute(req, timeout: .seconds(5)),
-              res.status == .ok,
-              let buf = try? await res.body.collect(upTo: 512 * 1024),
+        guard let (status, buf) = try? await executeIdempotentAndCollect(
+            req,
+            timeout: .seconds(10),
+            maxBytes: 512 * 1024,
+            maxAttempts: 2,
+            operation: "inspecting mounts for '\(name)'"
+        ),
+              status == .ok,
               let json = try? JSONSerialization.jsonObject(with: Data(buffer: buf)) as? [String: Any]
         else {
             return (nil, nil, [])

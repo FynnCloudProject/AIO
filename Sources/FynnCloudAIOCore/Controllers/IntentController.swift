@@ -512,6 +512,7 @@ public struct IntentController: RouteCollection, Sendable {
         let id = try requireValidAppId(req)
         let cName = ContainerPolicyEngine.appContainerName(for: id)
         let port = try requireValidPort(req)
+        try await reconciler.ensureAppOnSharedNetwork(id: id)
         try await docker.startContainer(name: cName)
         return try await appEndpointResponse(id: id, containerName: cName, port: port)
     }
@@ -528,6 +529,7 @@ public struct IntentController: RouteCollection, Sendable {
         let id = try requireValidAppId(req)
         let cName = ContainerPolicyEngine.appContainerName(for: id)
         let port = try requireValidPort(req)
+        try await reconciler.ensureAppOnSharedNetwork(id: id)
         try await docker.restartContainer(name: cName)
         return try await appEndpointResponse(id: id, containerName: cName, port: port)
     }
@@ -541,7 +543,7 @@ public struct IntentController: RouteCollection, Sendable {
         return AIOAppDeployResponse(
             containerName: containerName,
             internalEndpoint: endpoint,
-            network: ContainerPolicyEngine.appNetworkName(for: id)
+            network: ContainerPolicyEngine.appsNetwork
         )
     }
 

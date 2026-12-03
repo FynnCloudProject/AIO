@@ -117,7 +117,7 @@ extension ContainerPolicyEngine {
             SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
         }
 
-        // PostgreSQL (internal backend network; attached per-app only when an app uses Postgres)
+        // PostgreSQL (internal backend network + shared internal apps network for DB-enabled apps)
         let dbImage = img("db")
         var dbBinds = ["\(stack.resolvedPostgresVolume):/var/lib/postgresql/data"]
         var dbEnv = [
@@ -151,7 +151,7 @@ extension ContainerPolicyEngine {
             containerName: "fynncloud-db",
             image: dbImage,
             primaryNetwork: backendNetwork,
-            additionalNetworks: [],
+            additionalNetworks: [appsNetwork],
             estimatedMemoryMB: 512,
             env: dbEnv,
             cmd: nil,
@@ -304,7 +304,7 @@ extension ContainerPolicyEngine {
             containerName: "fynncloud-server",
             image: serverImage,
             primaryNetwork: backendNetwork,
-            additionalNetworks: [frontendNetwork],
+            additionalNetworks: [frontendNetwork, appsNetwork],
             estimatedMemoryMB: 512,
             env: serverEnv,
             cmd: nil,
@@ -545,7 +545,7 @@ extension ContainerPolicyEngine {
             extraHashSalt: livekitConfigHash
         )
 
-        return [dbPlan, redisPlan, serverPlan, webPlan, proxyPlan, officePlan, livekitPlan]
+        return [dbPlan, redisPlan, serverPlan, webPlan, proxyPlan, livekitPlan, officePlan]
     }
 
     private static func makeCorePlan(

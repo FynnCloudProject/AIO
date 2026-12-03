@@ -101,8 +101,9 @@ struct AIODaemonLifecycleHandler: LifecycleHandler {
                 guard await docker.ping(), let stack = try? await store.loadOrDefault() else { continue }
                 let runtime = await store.loadRuntimeState()
                 let backupBusy = await backupManager.isBackupOrRestoreActive
+                let reconcileBusy = await reconciler.isReconciling
 
-                if !stack.maintenanceMode && !runtime.updateInProgress && !backupBusy {
+                if !stack.maintenanceMode && !runtime.updateInProgress && !backupBusy && !reconcileBusy {
                     if let statuses = try? await reconciler.inspectComponentStatuses(stack: stack),
                        statuses.contains(where: { $0.enabled && ($0.state == "missing" || $0.state == "stopped") }) {
                         app.logger.warning("Detected stopped/missing enabled container(s); triggering reconcile")
@@ -185,7 +186,7 @@ public func configureAIOApplication(
         as: "setup"
     )
     app.asyncCommands.use(
-        AIOMigrateCommand(store: store, secrets: secrets, docker: docker, reconciler: reconciler),
+        AIOMigrateCommand(store: store, secrets: secrets, docker: docker, reconciler: reconciler, updateManager: updateManager),
         as: "migrate"
     )
     app.asyncCommands.use(

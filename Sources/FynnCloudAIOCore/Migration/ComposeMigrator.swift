@@ -588,7 +588,7 @@ public enum ComposeMigrator {
             composeVolumeSuffix: "onlyoffice_lib"
         )
 
-        // 5. Preserve currently running app/data images so migration never triggers an unexpected jump.
+        // 5. Capture currently running app/data images (used when --keep-images is set or when preserving an incompatible DB major version).
         var preservedImages = StackSpec.defaultImages
         let preservePairs: [(String, DockerContainerDetails?)] = [
             ("db", dbContainer),
@@ -604,13 +604,6 @@ public enum ComposeMigrator {
             {
                 preservedImages[key] = img
             }
-        }
-        // Sanity check Postgres major version if customized
-        if let dbImg = preservedImages["db"]?.lowercased(),
-           dbImg.contains("pg"),
-           !dbImg.contains("pg16") && !dbImg.contains(":16")
-        {
-            warnings.append("Detected non-PG16 database image '\(preservedImages["db"] ?? "")' — preserving your exact image tag.")
         }
 
         // 6. Extra server env vars (S3, SSO, AI, Branding, Mail, etc.)
@@ -653,6 +646,106 @@ public enum ComposeMigrator {
             euroofficeLibSource: euroofficeLibSource,
             preservedImages: preservedImages,
             extraServerEnv: extraServerEnv,
+            warnings: warnings
+        )
+    }
+
+    // MARK: - Target Release Image Resolution
+
+    public struct ResolvedMigrationImages: Sendable, Equatable {
+        public let version: String
+        public let images: [String: String]
+        public let warnings: [String]
+    }
+
+    public static func extractPostgresMajorVersion(from image: String) -> Int? {
+        let withoutDigest = image.split(separator: "@", maxSplits: 1).first.map(String.init) ?? image
+        let lastComponent = withoutDigest.split(separator: "/").last.map(String.init) ?? withoutDigest
+        guard let colonIdx = lastComponent.lastIndex(of: ":") else { return nil }
+        let tag = String(lastComponent[lastComponent.index(after: colonIdx)...]).lowercased()
+        guard !tag.isEmpty else { return nil }
+
+        // 1. Explicit `pg<N>` marker (e.g. `pgvector/pgvector:0.8.0-pg16`, `pg17-trixie`).
+        if let regex = try? NSRegularExpression(pattern: "(?:^|[-_.])pg([0-9]+)(?:$|[^0-9])"),
+           let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
+           let range = Range(match.range(at: 1), in: tag),
+           let major = Int(tag[range]),
+           (9...99).contains(major)
+        {
+            return major
+        }
+
+        // 2. Leading major version on standard postgres tags (e.g. `postgres:16-alpine`, `postgres:16.4`).
+        if let regex = try? NSRegularExpression(pattern: "^([0-9]+)(?:$|[.-])"),
+           let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
+           let range = Range(match.range(at: 1), in: tag),
+           let major = Int(tag[range]),
+           (9...99).contains(major)
+        {
+            return major
+        }
+
+        return nil
+    }
+
+    /// Resolves the target AIO release version and pinned container images for a Compose migration.
+    /// By default (`keepExistingImages == false`), adopts the latest verified AIO release (or built-in defaults
+    /// if the feed is unreachable) while guarding against incompatible PostgreSQL major-version/libc jumps.
+    public static func resolveTargetImages(
+        discovered: DiscoveredState,
+        releaseManifest: AIOReleaseManifest?,
+        keepExistingImages: Bool
+    ) -> ResolvedMigrationImages {
+        var warnings: [String] = []
+        let currentDBImage = discovered.containers["db"]?.configImage.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if keepExistingImages {
+            if let dbImg = currentDBImage,
+               !dbImg.isEmpty,
+               let curMajor = extractPostgresMajorVersion(from: dbImg),
+               curMajor != 16
+            {
+                warnings.append("Detected non-PG16 database image '\(dbImg)' — preserving your exact image tag.")
+            }
+            return ResolvedMigrationImages(
+                version: StackSpec().version,
+                images: discovered.preservedImages,
+                warnings: warnings
+            )
+        }
+
+        var targetImages = StackSpec.defaultImages
+        let targetVersion: String
+        if let manifest = releaseManifest {
+            targetVersion = manifest.version
+            for (comp, ref) in manifest.images {
+                targetImages[comp] = ref
+            }
+        } else {
+            targetVersion = StackSpec().version
+        }
+
+        // Never jump PostgreSQL major versions or libc flavor (musl/alpine vs glibc) across an existing data directory.
+        if let dbImg = currentDBImage,
+           !dbImg.isEmpty,
+           ContainerPolicyEngine.isSafeImageReference(dbImg),
+           let targetDB = targetImages["db"]
+        {
+            let curMajor = extractPostgresMajorVersion(from: dbImg)
+            let targetMajor = extractPostgresMajorVersion(from: targetDB)
+            let alpineMismatch = dbImg.lowercased().contains("alpine") != targetDB.lowercased().contains("alpine")
+            if let curMajor, let targetMajor, curMajor != targetMajor {
+                targetImages["db"] = dbImg
+                warnings.append("Detected PostgreSQL \(curMajor) database image '\(dbImg)' (AIO release uses PostgreSQL \(targetMajor)) — keeping existing DB image to avoid an incompatible major-version upgrade.")
+            } else if alpineMismatch {
+                targetImages["db"] = dbImg
+                warnings.append("Detected Alpine/non-Alpine database image mismatch ('\(dbImg)' vs '\(targetDB)') — keeping existing DB image to avoid collation incompatibility.")
+            }
+        }
+
+        return ResolvedMigrationImages(
+            version: targetVersion,
+            images: targetImages,
             warnings: warnings
         )
     }

@@ -304,4 +304,120 @@ struct ComposeMigrationTests {
         #expect(state.jwtSecret == nil)
         #expect(state.warnings.contains(where: { $0.contains("AUTH_JWT_SECRET") }))
     }
+
+    @Test("Extracts PostgreSQL major version from pgvector and postgres image tags")
+    func extractsPostgresMajorVersion() {
+        #expect(ComposeMigrator.extractPostgresMajorVersion(from: "pgvector/pgvector:0.8.0-pg16") == 16)
+        #expect(ComposeMigrator.extractPostgresMajorVersion(from: "pgvector/pgvector:0.8.0-pg16@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == 16)
+        #expect(ComposeMigrator.extractPostgresMajorVersion(from: "pgvector/pgvector:pg17") == 17)
+        #expect(ComposeMigrator.extractPostgresMajorVersion(from: "postgres:15-alpine") == 15)
+        #expect(ComposeMigrator.extractPostgresMajorVersion(from: "postgres:16.4-bookworm") == 16)
+        #expect(ComposeMigrator.extractPostgresMajorVersion(from: "postgres:latest") == nil)
+        #expect(ComposeMigrator.extractPostgresMajorVersion(from: "pgvector/pgvector:0.8.0") == nil)
+    }
+
+    @Test("Updates migrated containers to verified AIO release by default while protecting incompatible DB major versions")
+    func resolvesTargetImagesFromVerifiedRelease() throws {
+        let digest = String(repeating: "a", count: 64)
+        let manifest = AIOReleaseManifest(
+            version: "2026.12.03",
+            channel: .stable,
+            publishedAt: "2026-12-03T00:00:00Z",
+            releaseNotes: "Latest release",
+            images: [
+                "aio": "ghcr.io/fynncloudproject/aio:1.1.0@sha256:\(digest)",
+                "server": "ghcr.io/fynncloudproject/server:1.1.0@sha256:\(digest)",
+                "web": "ghcr.io/fynncloudproject/web:1.1.0@sha256:\(digest)",
+                "proxy": "caddy:2.11.9-alpine@sha256:\(digest)",
+                "db": "pgvector/pgvector:0.8.0-pg16@sha256:\(digest)",
+                "redis": "redis:7.4.1-alpine@sha256:\(digest)",
+                "eurooffice": "ghcr.io/euro-office/documentserver:v9.3.8@sha256:\(digest)",
+            ]
+        )
+
+        func makeState(dbImage: String) throws -> ComposeMigrator.DiscoveredState {
+            let db = DockerContainerDetails(
+                id: "db1",
+                name: "fynncloud-db",
+                configImage: dbImage,
+                running: true,
+                env: ["POSTGRES_DB=fynncloud", "POSTGRES_USER=fynncloud", "POSTGRES_PASSWORD=db-password"],
+                cmd: [],
+                labels: ["com.docker.compose.project": "fynncloud"],
+                mounts: [
+                    DockerMountInfo(type: "volume", name: "fynncloud_postgres_data", source: "/var/lib/docker/volumes/fynncloud_postgres_data/_data", destination: "/var/lib/postgresql/data")
+                ],
+                portBindings: [:]
+            )
+            let server = DockerContainerDetails(
+                id: "srv1",
+                name: "fynncloud-server",
+                configImage: "ghcr.io/fynncloudproject/server:0.9.0",
+                running: true,
+                env: [
+                    "SECURITY_ENCRYPTION_KEY=enc-key-value-at-least-32-bytes-long",
+                    "AUTH_JWT_SECRET=jwt-secret-value-at-least-32-bytes-long",
+                    "APP_FRONTEND_URL=https://cloud.example.com",
+                ],
+                cmd: [],
+                labels: ["com.docker.compose.project": "fynncloud"],
+                mounts: [],
+                portBindings: [:]
+            )
+            let web = DockerContainerDetails(
+                id: "web1",
+                name: "fynncloud-web",
+                configImage: "ghcr.io/fynncloudproject/web:0.9.0",
+                running: true,
+                env: [],
+                cmd: [],
+                labels: ["com.docker.compose.project": "fynncloud"],
+                mounts: [],
+                portBindings: [:]
+            )
+            return try ComposeMigrator.resolveDiscoveredState(
+                containers: ["db": db, "server": server, "web": web],
+                dotEnv: [:],
+                composeProjectOverride: nil
+            )
+        }
+
+        // Standard PG16 stack updates all components (including db & aio) to the signed release.
+        let pg16State = try makeState(dbImage: "pgvector/pgvector:0.8.0-pg16")
+        let upgraded = ComposeMigrator.resolveTargetImages(
+            discovered: pg16State,
+            releaseManifest: manifest,
+            keepExistingImages: false
+        )
+        #expect(upgraded.version == "2026.12.03")
+        #expect(upgraded.images["server"] == manifest.images["server"])
+        #expect(upgraded.images["web"] == manifest.images["web"])
+        #expect(upgraded.images["db"] == manifest.images["db"])
+        #expect(upgraded.images["aio"] == manifest.images["aio"])
+        #expect(upgraded.warnings.isEmpty)
+
+        // Incompatible PG15 stack still updates server/web/redis/proxy, but keeps existing PG15 DB image with a warning.
+        let pg15State = try makeState(dbImage: "pgvector/pgvector:0.8.0-pg15")
+        let guarded = ComposeMigrator.resolveTargetImages(
+            discovered: pg15State,
+            releaseManifest: manifest,
+            keepExistingImages: false
+        )
+        #expect(guarded.version == "2026.12.03")
+        #expect(guarded.images["server"] == manifest.images["server"])
+        #expect(guarded.images["web"] == manifest.images["web"])
+        #expect(guarded.images["db"] == "pgvector/pgvector:0.8.0-pg15")
+        #expect(guarded.warnings.contains(where: { $0.contains("PostgreSQL 15") }))
+
+        // --keep-images keeps old Compose tags without adopting manifest images.
+        let kept = ComposeMigrator.resolveTargetImages(
+            discovered: pg16State,
+            releaseManifest: manifest,
+            keepExistingImages: true
+        )
+        #expect(kept.version == StackSpec().version)
+        #expect(kept.images["server"] == "ghcr.io/fynncloudproject/server:0.9.0")
+        #expect(kept.images["web"] == "ghcr.io/fynncloudproject/web:0.9.0")
+        #expect(kept.images["db"] == "pgvector/pgvector:0.8.0-pg16")
+    }
 }

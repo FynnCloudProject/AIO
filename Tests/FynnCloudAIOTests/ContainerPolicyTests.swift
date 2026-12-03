@@ -53,7 +53,7 @@ struct ContainerPolicyTests {
         }
     }
 
-    @Test("Enforces app sandbox defaults, mount prefix blocking, resource clamping, and per-app networks")
+    @Test("Enforces app sandbox defaults, mount prefix blocking, resource clamping, and shared apps network")
     func enforcesAppSandboxInvariants() throws {
         #expect(ContainerPolicyEngine.sanitizedMountPath("/etc/cron.d") == "/data")
         #expect(ContainerPolicyEngine.sanitizedMountPath("/usr/local/bin") == "/data")
@@ -112,8 +112,11 @@ struct ContainerPolicyTests {
         let built = try ContainerPolicyEngine.buildAppContainerSpec(request: validReq, allowedRegistries: ["ghcr.io"])
         #expect(built.containerName == "fynncloud-app-talk")
         #expect(built.volumeName == "fynncloud-app-data-talk")
-        #expect(built.networkName == "fynncloud-app-net-talk")
+        #expect(built.networkName == "fynncloud-apps-network")
         #expect(built.requiresDatabase == true)
+        #expect(ContainerPolicyEngine.isLegacyPerAppNetwork("fynncloud-app-net-talk") == true)
+        #expect(ContainerPolicyEngine.isLegacyPerAppNetwork("fynncloud-apps-network-talk") == true)
+        #expect(ContainerPolicyEngine.isLegacyPerAppNetwork("fynncloud-apps-network") == false)
 
         let decodedPayload = try built.decodedPayload()
         let env = (decodedPayload["Env"] as? [String]) ?? []
@@ -170,10 +173,13 @@ struct ContainerPolicyTests {
         #expect(redisCmd == ["redis-server", "/etc/redis/redis.conf"])
 
         #expect(byId["db"]?.primaryNetwork == "fynncloud-backend")
-        #expect(byId["db"]?.additionalNetworks == [])
+        #expect(byId["db"]?.additionalNetworks == ["fynncloud-apps-network"])
         let dbEnv = ((try? byId["db"]?.decodedPayload())?["Env"] as? [String]) ?? []
         #expect(dbEnv.contains("POSTGRES_PASSWORD_FILE=/run/secrets/db_password"))
         #expect(!dbEnv.contains(where: { $0.hasPrefix("POSTGRES_PASSWORD=") }))
+
+        #expect(byId["server"]?.primaryNetwork == "fynncloud-backend")
+        #expect(byId["server"]?.additionalNetworks == ["fynncloud-frontend", "fynncloud-apps-network"])
 
         #expect(byId["web"]?.primaryNetwork == "fynncloud-frontend")
         #expect(byId["web"]?.additionalNetworks == [])

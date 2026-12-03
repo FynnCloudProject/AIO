@@ -22,6 +22,10 @@ public actor StackReconciler {
     private let secrets: SecretsManager
     private let docker: DockerEngineClient
     private let logger: Logger
+    private var isCurrentlyReconciling = false
+    private var activeComponentStates: [String: String] = [:]
+
+    public var isReconciling: Bool { isCurrentlyReconciling }
 
     public init(
         store: StackStore,
@@ -54,13 +58,26 @@ public actor StackReconciler {
         forcePull: Bool = false,
         onProgress: (@Sendable (String) -> Void)? = nil
     ) async throws -> [AIOComponentStatus] {
+        // Serialize overlapping reconcile calls across actor suspension points so concurrent triggers
+        // (e.g. setup-claim deferred reconcile + 15s health monitor) never race on container recreation.
+        while isCurrentlyReconciling {
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        isCurrentlyReconciling = true
+        defer {
+            isCurrentlyReconciling = false
+            activeComponentStates.removeAll()
+        }
+
         let stack = try await store.loadOrDefault()
         let secretsSnap = try await readSecretsSnapshot()
         let extraServerEnv = await secrets.readServerExtraEnv()
         let (caddyfile, caddyHash) = CaddyfileGenerator.generate(for: stack)
 
         do {
-            // 1. Build desired container plans and pull missing images concurrently
+            // 1. Build desired container plans and pull missing core images concurrently.
+            // Optional components (e.g. LiveKit, EuroOffice) are pulled individually when reconciled so
+            // lightweight services start immediately without blocking behind multi-GB images.
             let plans = ContainerPolicyEngine.buildCoreStackPlans(
                 stack: stack,
                 secrets: secretsSnap,
@@ -70,29 +87,40 @@ public actor StackReconciler {
             )
             let carrierImage = stack.pinnedImages["proxy"] ?? StackSpec.defaultImages["proxy"] ?? "caddy:2.11.9-alpine"
 
-            var seenImages = Set<String>()
-            var uniqueImages: [String] = []
-            for ref in [carrierImage] + plans.filter(\.enabled).map(\.image) {
-                if seenImages.insert(ref).inserted {
-                    uniqueImages.append(ref)
+            for plan in plans where plan.enabled && !plan.core {
+                let existing = try? await docker.inspectContainer(name: plan.containerName)
+                if forcePull || existing?.running != true {
+                    let existsLocally = await docker.imageExists(reference: plan.image)
+                    activeComponentStates[plan.id] = (forcePull || !existsLocally) ? "pulling" : "starting"
                 }
             }
 
-            var imagesToPull: [String] = []
+            var seenCoreImages = Set<String>()
+            var uniqueCoreImages: [String] = []
+            for ref in [carrierImage] + plans.filter({ $0.enabled && $0.core }).map(\.image) {
+                if seenCoreImages.insert(ref).inserted {
+                    uniqueCoreImages.append(ref)
+                }
+            }
+
+            var coreImagesToPull: [String] = []
             if forcePull {
-                imagesToPull = uniqueImages
+                coreImagesToPull = uniqueCoreImages
             } else {
-                for ref in uniqueImages {
+                for ref in uniqueCoreImages {
                     let exists = await docker.imageExists(reference: ref)
                     if !exists {
-                        imagesToPull.append(ref)
+                        coreImagesToPull.append(ref)
                     }
                 }
             }
-            if !imagesToPull.isEmpty {
-                onProgress?("Pulling \(imagesToPull.count) image(s)...")
+            if !coreImagesToPull.isEmpty {
+                for plan in plans where plan.enabled && plan.core && coreImagesToPull.contains(plan.image) {
+                    activeComponentStates[plan.id] = "pulling"
+                }
+                onProgress?("Pulling \(coreImagesToPull.count) core image(s)...")
                 try await withThrowingTaskGroup(of: Void.self) { group in
-                    for ref in imagesToPull {
+                    for ref in coreImagesToPull {
                         group.addTask {
                             try await self.docker.ensureImage(reference: ref, forcePull: forcePull)
                         }
@@ -101,9 +129,10 @@ public actor StackReconciler {
                 }
             }
 
-            // 2. Ensure the segmented core networks exist
+            // 2. Ensure the segmented core networks exist (`frontend`, `backend` internal, `apps` shared internal)
             try await docker.ensureNetwork(name: ContainerPolicyEngine.frontendNetwork, isInternal: false)
             try await docker.ensureNetwork(name: ContainerPolicyEngine.backendNetwork, isInternal: true)
+            try await docker.ensureNetwork(name: ContainerPolicyEngine.appsNetwork, isInternal: appsNetworkIsInternal)
 
             // 3. Ensure core named volumes exist (skip absolute host bind-mount overrides)
             let coreVolumes = [
@@ -205,6 +234,16 @@ public actor StackReconciler {
                     continue
                 }
 
+                if !plan.core {
+                    let imageMissing = !(await docker.imageExists(reference: plan.image))
+                    if forcePull || imageMissing {
+                        activeComponentStates[plan.id] = "pulling"
+                        logger.info("Pulling image for optional component '\(plan.id)' (\(plan.image))")
+                        onProgress?("Pulling \(plan.containerName)...")
+                        try await docker.ensureImage(reference: plan.image, forcePull: forcePull)
+                    }
+                }
+
                 let existing = try await docker.inspectContainer(name: plan.containerName)
                 let currentHash = existing?.labels["ch.fynncloud.aio.spec-hash"]
                 let desiredImage = await docker.inspectImage(reference: plan.image)
@@ -217,25 +256,39 @@ public actor StackReconciler {
 
                 var startedNow = false
                 if existing == nil || currentHash != plan.specHash || imageChanged {
+                    activeComponentStates[plan.id] = "starting"
                     logger.info("Reconciling container '\(plan.containerName)' (component: \(plan.id))")
                     onProgress?("Starting \(plan.containerName)...")
                     try await docker.removeContainerIfPresent(name: plan.containerName)
                     try await docker.createContainer(name: plan.containerName, payloadData: plan.createPayloadData)
                     for extraNet in plan.additionalNetworks {
-                        try await docker.connectContainer(containerName: plan.containerName, toNetwork: extraNet)
+                        try await docker.connectContainer(
+                            containerName: plan.containerName,
+                            toNetwork: extraNet,
+                            aliases: Self.networkAliases(for: plan.id, network: extraNet)
+                        )
                     }
                     try await docker.startContainer(name: plan.containerName)
                     startedNow = true
                 } else if let existing, !existing.running {
+                    activeComponentStates[plan.id] = "starting"
                     onProgress?("Starting \(plan.containerName)...")
                     for extraNet in plan.additionalNetworks where !existing.networks.contains(extraNet) {
-                        try await docker.connectContainer(containerName: plan.containerName, toNetwork: extraNet)
+                        try await docker.connectContainer(
+                            containerName: plan.containerName,
+                            toNetwork: extraNet,
+                            aliases: Self.networkAliases(for: plan.id, network: extraNet)
+                        )
                     }
                     try await docker.startContainer(name: plan.containerName)
                     startedNow = true
                 } else if let existing {
                     for extraNet in plan.additionalNetworks where !existing.networks.contains(extraNet) {
-                        try await docker.connectContainer(containerName: plan.containerName, toNetwork: extraNet)
+                        try await docker.connectContainer(
+                            containerName: plan.containerName,
+                            toNetwork: extraNet,
+                            aliases: Self.networkAliases(for: plan.id, network: extraNet)
+                        )
                     }
                 }
 
@@ -245,7 +298,11 @@ public actor StackReconciler {
                     onProgress?("Waiting for \(plan.containerName) to become ready...")
                     await waitForContainerHealthy(name: plan.containerName, timeoutSeconds: 30)
                 }
+                activeComponentStates.removeValue(forKey: plan.id)
             }
+
+            // 6. Migrate any existing app containers off legacy per-app networks onto the shared apps network.
+            await migrateLegacyAppNetworksToSharedNetwork()
 
             try await store.updateRuntimeState { state in
                 state.lastReconciledAt = Date()
@@ -309,6 +366,7 @@ public actor StackReconciler {
             }
 
             guard dockerReachable, let inspected = try? await docker.inspectContainer(name: plan.containerName) else {
+                let fallbackState = dockerReachable ? (activeComponentStates[plan.id] ?? "missing") : "unknown"
                 results.append(
                     AIOComponentStatus(
                         id: plan.id,
@@ -318,7 +376,7 @@ public actor StackReconciler {
                         enabled: true,
                         containerName: plan.containerName,
                         image: plan.image,
-                        state: dockerReachable ? "missing" : "unknown",
+                        state: fallbackState,
                         estimatedMemoryMB: plan.estimatedMemoryMB,
                         publicURL: publicURL
                     )
@@ -327,10 +385,14 @@ public actor StackReconciler {
             }
 
             let state: String
-            if !inspected.running {
+            if let activeState = activeComponentStates[plan.id] {
+                state = activeState
+            } else if !inspected.running {
                 state = "stopped"
             } else if inspected.healthStatus == "unhealthy" {
                 state = "unhealthy"
+            } else if inspected.healthStatus == "starting" {
+                state = "starting"
             } else {
                 state = "running"
             }
@@ -393,6 +455,87 @@ public actor StackReconciler {
 
     // MARK: - Third-Party App Orchestration
 
+    private var appsNetworkIsInternal: Bool {
+        (Environment.get("AIO_APPS_NETWORK_INTERNAL") ?? "true").lowercased() != "false"
+    }
+
+    private static func networkAliases(for planId: String, network: String) -> [String] {
+        guard network == ContainerPolicyEngine.appsNetwork else { return [] }
+        switch planId {
+        case "db":
+            return ["db"]
+        case "server":
+            return ["server"]
+        default:
+            return []
+        }
+    }
+
+    /// Moves any existing `fynncloud-app-*` containers off legacy per-app networks onto `fynncloud-apps-network`
+    /// and removes the now-empty legacy per-app networks.
+    private func migrateLegacyAppNetworksToSharedNetwork() async {
+        let sharedNet = ContainerPolicyEngine.appsNetwork
+        let appContainers = await docker.listContainers(namePrefix: "fynncloud-app-", includeStopped: true)
+        var legacyNetworksToClean = Set<String>()
+
+        for containerName in appContainers {
+            guard let inspected = try? await docker.inspectContainer(name: containerName) else {
+                continue
+            }
+            if !inspected.networks.contains(sharedNet) {
+                do {
+                    try await docker.connectContainer(containerName: containerName, toNetwork: sharedNet)
+                    logger.info("Connected app container '\(containerName)' to shared network '\(sharedNet)'")
+                } catch {
+                    logger.warning("Failed to connect app container '\(containerName)' to '\(sharedNet)': \(error)")
+                    continue
+                }
+            }
+            for net in inspected.networks where ContainerPolicyEngine.isLegacyPerAppNetwork(net) {
+                await docker.disconnectContainer(containerName: containerName, fromNetwork: net)
+                legacyNetworksToClean.insert(net)
+            }
+        }
+
+        for prefix in ["fynncloud-app-net-", "\(sharedNet)-"] {
+            for net in await docker.listNetworks(prefix: prefix) {
+                legacyNetworksToClean.insert(net)
+            }
+        }
+
+        for legacyNet in legacyNetworksToClean.sorted() {
+            await docker.disconnectContainer(containerName: "fynncloud-server", fromNetwork: legacyNet)
+            await docker.disconnectContainer(containerName: "fynncloud-db", fromNetwork: legacyNet)
+            await docker.removeNetwork(name: legacyNet)
+        }
+    }
+
+    /// Ensures the shared apps network exists and that the app container, server, and database are attached to it.
+    public func ensureAppOnSharedNetwork(id: String) async throws {
+        let sharedNet = ContainerPolicyEngine.appsNetwork
+        let cName = ContainerPolicyEngine.appContainerName(for: id)
+        try await docker.ensureNetwork(name: sharedNet, isInternal: appsNetworkIsInternal)
+
+        if (try? await docker.inspectContainer(name: "fynncloud-server")) != nil {
+            try await docker.connectContainer(containerName: "fynncloud-server", toNetwork: sharedNet, aliases: ["server"])
+        }
+        if (try? await docker.inspectContainer(name: "fynncloud-db")) != nil {
+            try await docker.connectContainer(containerName: "fynncloud-db", toNetwork: sharedNet, aliases: ["db"])
+        }
+
+        if let inspected = try await docker.inspectContainer(name: cName) {
+            if !inspected.networks.contains(sharedNet) {
+                try await docker.connectContainer(containerName: cName, toNetwork: sharedNet)
+            }
+            for net in inspected.networks where ContainerPolicyEngine.isLegacyPerAppNetwork(net) {
+                await docker.disconnectContainer(containerName: cName, fromNetwork: net)
+                await docker.disconnectContainer(containerName: "fynncloud-server", fromNetwork: net)
+                await docker.disconnectContainer(containerName: "fynncloud-db", fromNetwork: net)
+                await docker.removeNetwork(name: net)
+            }
+        }
+    }
+
     public func deployApp(_ request: AIOAppDeployRequest) async throws -> AIOAppDeployResponse {
         let stack = try await store.loadOrDefault()
         let allowHostLoopbackDev = (Environment.get("AIO_ALLOW_HOST_LOOPBACK_DEV") ?? "false").lowercased() == "true"
@@ -404,10 +547,8 @@ public actor StackReconciler {
             allowWritableRootfs: allowWritableRootfs
         )
 
-        // Isolate each third-party app on its own internal bridge network (no lateral app-to-app traffic,
-        // and no outbound internet / cloud metadata egress by default unless explicitly opted in).
-        let appsInternal = (Environment.get("AIO_APPS_NETWORK_INTERNAL") ?? "true").lowercased() != "false"
-        try await docker.ensureNetwork(name: validated.networkName, isInternal: appsInternal)
+        // Attach all third-party apps to the shared apps network (internal by default: no outbound internet / metadata egress).
+        try await docker.ensureNetwork(name: validated.networkName, isInternal: appsNetworkIsInternal)
         try await docker.ensureImage(reference: validated.image)
         if let vol = validated.volumeName {
             try await docker.ensureVolume(
@@ -422,15 +563,29 @@ public actor StackReconciler {
 
         try await docker.removeContainerIfPresent(name: validated.containerName)
         try await docker.createContainer(name: validated.containerName, payloadData: validated.createPayloadData)
-        // Connect `fynncloud-server` so the backend proxy can reach the app container on its isolated network.
+        // Ensure `fynncloud-server` and `fynncloud-db` are connected to the shared apps network.
         if (try? await docker.inspectContainer(name: "fynncloud-server")) != nil {
-            try await docker.connectContainer(containerName: "fynncloud-server", toNetwork: validated.networkName)
+            try await docker.connectContainer(
+                containerName: "fynncloud-server",
+                toNetwork: validated.networkName,
+                aliases: ["server"]
+            )
         }
-        // Only expose `fynncloud-db` to this app's isolated network when the app actually has a provisioned DB.
-        if validated.requiresDatabase, (try? await docker.inspectContainer(name: "fynncloud-db")) != nil {
-            try await docker.connectContainer(containerName: "fynncloud-db", toNetwork: validated.networkName)
+        if (try? await docker.inspectContainer(name: "fynncloud-db")) != nil {
+            try await docker.connectContainer(
+                containerName: "fynncloud-db",
+                toNetwork: validated.networkName,
+                aliases: ["db"]
+            )
         }
         try await docker.startContainer(name: validated.containerName)
+
+        // Clean up any leftover legacy per-app bridge network from earlier AIO/Compose versions.
+        for legacyNet in ContainerPolicyEngine.legacyPerAppNetworkNames(for: request.spec.id) {
+            await docker.disconnectContainer(containerName: "fynncloud-server", fromNetwork: legacyNet)
+            await docker.disconnectContainer(containerName: "fynncloud-db", fromNetwork: legacyNet)
+            await docker.removeNetwork(name: legacyNet)
+        }
 
         var endpoint = "http://\(validated.containerName):\(validated.port)"
         if allowHostLoopbackDev && request.bindLoopbackForHostDev,
@@ -446,15 +601,16 @@ public actor StackReconciler {
         )
     }
 
-    /// Stops and removes a third-party app container, disconnects and deletes its isolated network,
+    /// Stops and removes a third-party app container, cleans up any leftover legacy per-app network,
     /// and optionally purges its data volume.
     public func removeApp(id: String, purge: Bool) async throws {
         let cName = ContainerPolicyEngine.appContainerName(for: id)
-        let netName = ContainerPolicyEngine.appNetworkName(for: id)
         try await docker.removeContainerIfPresent(name: cName)
-        await docker.disconnectContainer(containerName: "fynncloud-server", fromNetwork: netName)
-        await docker.disconnectContainer(containerName: "fynncloud-db", fromNetwork: netName)
-        await docker.removeNetwork(name: netName)
+        for legacyNet in ContainerPolicyEngine.legacyPerAppNetworkNames(for: id) {
+            await docker.disconnectContainer(containerName: "fynncloud-server", fromNetwork: legacyNet)
+            await docker.disconnectContainer(containerName: "fynncloud-db", fromNetwork: legacyNet)
+            await docker.removeNetwork(name: legacyNet)
+        }
         if purge {
             try await docker.removeVolume(name: ContainerPolicyEngine.appVolumeName(for: id))
         }
