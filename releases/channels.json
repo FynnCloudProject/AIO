@@ -1,6 +1,6 @@
 {
   "stable": {
-    "version": "2026.12.03",
+    "version": "2026.12.09",
     "releaseNotes": "FynnCloud AIO stable release.",
     "images": {
       "aio": "ghcr.io/fynncloudproject/aio:1.0.0",
@@ -15,7 +15,7 @@
     }
   },
   "beta": {
-    "version": "2026.12.03",
+    "version": "2026.12.09",
     "releaseNotes": "FynnCloud AIO beta release.",
     "images": {
       "aio": "ghcr.io/fynncloudproject/aio:1.0.0",
